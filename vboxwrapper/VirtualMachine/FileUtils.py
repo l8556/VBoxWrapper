@@ -1,4 +1,6 @@
 # -*- coding: utf-8 -*-
+import ntpath
+import posixpath
 from collections import deque
 from contextlib import contextmanager, nullcontext
 from os import makedirs, sep, walk
@@ -360,8 +362,9 @@ class FileUtils:
 
             if to_guest:
                 self.create_dir(destination)
+                guest_path = self._guest_path_module()
                 for _, relative_path in entries:
-                    remote_parent = dirname(self._join_guest_path(destination, relative_path))
+                    remote_parent = guest_path.dirname(self._join_guest_path(destination, relative_path))
                     if remote_parent and remote_parent.rstrip('/\\') != destination.rstrip('/\\'):
                         self.create_dir(remote_parent)
             else:
@@ -376,6 +379,7 @@ class FileUtils:
                             absolute_path, remote_path, [constants.FileCopyFlag_None]
                         )
                     else:
+                        # relative_path always uses '/', whatever the guest and the host are
                         local_path = join(destination, relative_path.replace('/', sep))
                         makedirs(dirname(local_path) or destination, exist_ok=True)
                         progress = guest_session.fileCopyFromGuest(
@@ -418,7 +422,7 @@ class FileUtils:
         """
         List files under a guest directory.
         :param root: Guest directory to walk.
-        :return: List of (absolute_path, path_relative_to_root) tuples.
+        :return: List of (absolute_path, path_relative_to_root) tuples, the relative path with '/' separators.
         """
         if self._is_windows_guest():
             command = (
@@ -428,7 +432,7 @@ class FileUtils:
             result = self.run_cmd(
                 command, shell='powershell', stdout=False, stderr=False, status_bar=False
             )
-            separator = '\\'
+            guest_path = ntpath
         else:
             result = self.run_cmd(
                 f'find "{root}" -type f -print',
@@ -436,25 +440,53 @@ class FileUtils:
                 stderr=False,
                 status_bar=False,
             )
-            separator = '/'
+            guest_path = posixpath
 
         if result.returncode != 0:
             raise VboxException(f"|ERROR|{self.name}| Unable to list files in {root}: {result.stderr}")
 
-        root_prefix = root.rstrip('/\\') + separator
         entries = []
         for line in result.stdout.splitlines():
             absolute_path = line.strip()
             if not absolute_path:
                 continue
-            if absolute_path.startswith(root_prefix):
-                relative_path = absolute_path[len(root_prefix):]
-            elif absolute_path.rstrip('/\\') == root.rstrip('/\\'):
-                continue
-            else:
-                relative_path = basename(absolute_path)
-            entries.append((absolute_path, relative_path))
+            relative_path = self._guest_relative_path(guest_path, absolute_path, root)
+            if relative_path:
+                entries.append((absolute_path, relative_path))
         return entries
+
+    @staticmethod
+    def _guest_relative_path(guest_path, absolute_path: str, root: str) -> str | None:
+        """
+        Get the path of a listed guest file relative to the guest directory it was listed from.
+
+        The path rules are those of the guest, never of the host: Windows lists 'C:\\Users\\U\\out\\a.zip'
+        for the root 'C:/Users/u/out', with backslashes and the real case of the names. Taken with the
+        rules of a macOS or Linux host, such a line matched no root and the whole of it became the name
+        of the file on the host; on a Windows host the subdirectories were dropped.
+        :param guest_path: ntpath for a Windows guest, posixpath for the other guests.
+        :param absolute_path: Path of the file as the guest listed it.
+        :param root: Guest directory the file was listed from.
+        :return: Relative path with '/' separators, None for the root itself.
+        """
+        root_key = guest_path.normcase(guest_path.normpath(root)).rstrip(guest_path.sep)
+        path = guest_path.normpath(absolute_path)
+        path_key = guest_path.normcase(path)
+
+        if path_key == root_key:
+            return None
+
+        if root_key == '.':
+            # the root '.' is listed as './sub/a.txt', which normpath turns into 'sub/a.txt'
+            inside = not guest_path.isabs(path)
+        else:
+            inside = path_key.startswith(root_key + guest_path.sep)
+
+        if inside:
+            relative_path = guest_path.relpath(path, root)
+        else:
+            relative_path = guest_path.basename(path)
+        return relative_path.replace(guest_path.sep, '/')
 
     @staticmethod
     def _iter_host_files(root: str) -> list:
@@ -478,6 +510,14 @@ class FileUtils:
         """
         os_type = (self.os_type or self.vm.get_os_type() or '').lower()
         return 'windows' in os_type
+
+    def _guest_path_module(self):
+        """
+        Get the path module with the path rules of the guest, which differ from those of the host
+        when a Windows guest runs on a macOS or Linux host and the other way round.
+        :return: ntpath for a Windows guest, posixpath for the other guests.
+        """
+        return ntpath if self._is_windows_guest() else posixpath
 
     @staticmethod
     def _join_guest_path(root: str, relative_path: str) -> str:

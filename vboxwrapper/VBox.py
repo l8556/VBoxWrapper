@@ -26,7 +26,8 @@ class Vbox:
             if match
         ]
         if isinstance(group_name, str):
-            return [vm for vm in vm_list if VirtualMachine(vm[1]).get_group_name() == self.check_group_name(group_name)]
+            group_name = self.check_group_name(group_name)
+            return [vm for vm in vm_list if group_name in VirtualMachine(vm[1]).get_group_names()]
         return vm_list
 
     def check_vm_names(self, vm_names: list | str) -> list | str:
@@ -99,4 +100,7 @@ class Vbox:
         :param command: Command to run.
         :return: Lines of the standard output.
         """
-        return cmd.run(command, stdout=False, stderr=False).stdout.splitlines()
+        result = cmd.run(command, stdout=False, stderr=False)
+        if result.returncode != 0:
+            raise VboxException(f"[red]|ERROR| {command} failed with exit code {result.returncode}: {result.stderr}")
+        return result.stdout.splitlines()

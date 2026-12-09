@@ -287,6 +287,9 @@ class VirtualMachine:
     def get_group_name(self) -> Optional[str]:
         return self.info.get_group_name()
 
+    def get_group_names(self) -> list[str]:
+        return self.info.get_group_names()
+
     def is_registered(self) -> bool:
         """
         Check if the current virtual machine is registered in VirtualBox.

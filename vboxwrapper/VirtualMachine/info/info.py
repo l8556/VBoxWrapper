@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 import re
-from os.path import isfile, dirname
+from os.path import basename, isfile, dirname
 from typing import Optional
 
 from .vm_config import ConfigParser, ConfigEditor
@@ -296,6 +296,17 @@ class Info:
         groups = self._api.array(self.machine, 'groups') if self.machine is not None else []
         group_name = groups[0].strip() if groups else None
         return group_name.replace('/', '') if group_name else None
+
+    def get_group_names(self) -> list[str]:
+        """
+        Get the names of all groups of the virtual machine, named as Vbox.get_group_list names them:
+        the last part of the group path, an empty string for the root group "/".
+        The groups of an inaccessible VM cannot be read, so it has none.
+        :return: Group names of the virtual machine.
+        """
+        if self.is_inaccessible():
+            return []
+        return [basename(group.strip()) for group in self._api.array(self.machine, 'groups')]
 
     @classmethod
     def get_default_machine_folder(cls) -> Optional[str]:

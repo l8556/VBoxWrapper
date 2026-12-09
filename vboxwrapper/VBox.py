@@ -1,16 +1,18 @@
 # -*- coding: utf-8 -*-
+import re
 from os.path import basename
 
 from . import VirtualMachine
 from .VMExceptions import VboxException
 from .commands import Commands as cmd
-from subprocess import getoutput
 
 
 class Vbox:
     """
     Class for interacting with VirtualBox and managing virtual machines.
     """
+    # A line of `vboxmanage list vms`: "<name>" {<uuid>}. The name may contain spaces.
+    _vm_line = re.compile(r'"(?P<name>.*)" \{(?P<uuid>[0-9a-fA-F-]+)\}')
 
     def vm_list(self, group_name: str = None) -> list[list[str]]:
         """
@@ -19,8 +21,9 @@ class Vbox:
         :return: List of virtual machine names and UUIDs. [[name, uuid]]
         """
         vm_list = [
-            [vm[0].replace('"', ''), vm[1].translate(str.maketrans('', '', '{}'))]
-            for vm in [vm.split() for vm in getoutput(cmd.list).split('\n')]
+            [match['name'], match['uuid']]
+            for match in map(self._vm_line.fullmatch, self._vboxmanage_lines(cmd.list))
+            if match
         ]
         if isinstance(group_name, str):
             return [vm for vm in vm_list if VirtualMachine(vm[1]).get_group_name() == self.check_group_name(group_name)]
@@ -60,7 +63,7 @@ class Vbox:
         Get a list of available groups.
         :return: List of group names.
         """
-        return [basename(group) for group in getoutput(cmd.group_list).replace('"', '').split('\n')]
+        return [basename(group.replace('"', '')) for group in Vbox._vboxmanage_lines(cmd.group_list)]
 
     def check_group_name(self, group_name: str) -> str:
         """
@@ -86,3 +89,14 @@ class Vbox:
             if vm_name_or_uuid in (vm_name, vm_uuid):
                 return True
         return False
+
+    @staticmethod
+    def _vboxmanage_lines(command: str) -> list[str]:
+        """
+        Run a vboxmanage command and get the lines of its output.
+        vboxmanage writes UTF-8, so the output is read as UTF-8 and not in the locale encoding
+        (cp1251 and the like on Windows), which garbles non-ASCII names.
+        :param command: Command to run.
+        :return: Lines of the standard output.
+        """
+        return cmd.run(command, stdout=False, stderr=False).stdout.splitlines()

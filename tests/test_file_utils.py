@@ -195,6 +195,7 @@ class TestRunCmd:
         """The rest of it is lost together with its end, so the command would never finish."""
         cat = process()
         cat.status, cat.write.side_effect = f'ProcessStatus_{status}', [65536]
+        cat.waitFor.side_effect = [None] * 5  # a broken check has to fail here instead of waiting forever
         guest.session.processCreate.return_value = cat
         result = files.run_cmd('cat', stdin='x' * 70000)
         assert result.returncode == code and ('65536 of 70001 bytes' in result.stderr) == bool(code)

@@ -3,6 +3,7 @@ import re
 from os.path import basename, dirname, isfile, normcase, realpath
 from typing import Optional
 
+from ...VMExceptions import VirtualMachinException
 from ...api import VboxApi
 from ...console import console
 from .parameters import read_parameters
@@ -57,7 +58,8 @@ class Info:
             if not self.__vm_id_is_uuid:
                 self.__name = self.vm_id
             elif not self.is_inaccessible():
-                self.__name = self.machine.name
+                with self._errors("read the name"):
+                    self.__name = self.machine.name
         return self.__name
 
     @property
@@ -71,7 +73,8 @@ class Info:
             if self.__vm_id_is_uuid:
                 self.__uuid = self.vm_id
             elif self.machine is not None:
-                self.__uuid = str(self.machine.id).strip('{}')
+                with self._errors("read the UUID"):
+                    self.__uuid = str(self.machine.id).strip('{}')
         return self.__uuid
 
     @property
@@ -126,7 +129,17 @@ class Info:
         The path is reported for inaccessible machines as well.
         """
         self.refresh()
-        self.__config_path = self.machine.settingsFilePath if self.machine is not None else None
+        self.__config_path = self.loaded_config_path if self.machine is not None else None
+
+    @property
+    def loaded_config_path(self) -> str:
+        """
+        Get the path of the .vbox file VirtualBox has loaded the registered machine from.
+        Unlike config_path it is never the file given by the caller.
+        :return: Path to the virtual machine configuration file.
+        """
+        with self._errors("read the path of the .vbox file"):
+            return self.machine.settingsFilePath
 
     def refresh(self) -> None:
         """
@@ -149,7 +162,10 @@ class Info:
         Check if the virtual machine is inaccessible.
         :return: True if the VM is inaccessible, False otherwise.
         """
-        return self.machine is None or not self.machine.accessible
+        if self.machine is None:
+            return True
+        with self._errors("read the state"):
+            return not self.machine.accessible
 
     def is_offline(self) -> bool:
         """
@@ -159,8 +175,7 @@ class Info:
         """
         if self.is_inaccessible():
             return True
-        loaded, given = self.machine.settingsFilePath, self.config_path
-        return normcase(realpath(loaded)) != normcase(realpath(given))
+        return normcase(realpath(self.loaded_config_path)) != normcase(realpath(self.config_path))
 
     def get(self, machine_readable: bool = False) -> str:
         """
@@ -176,10 +191,11 @@ class Info:
         """
         Get a specific parameter of the virtual machine.
         :param parameter: Name of the parameter in any case: a property of IMachine, e.g. OSTypeId, or
-        a name used by `VBoxManage showvminfo --machinereadable`, e.g. VMState or bridgeadapter1.
+        a name used by `VBoxManage showvminfo --machinereadable`, e.g. VMState or bridgeadapter1. Only the
+        names listed in parameters.py are known, the rare ones (recording, serial ports, ...) are not.
         :param machine_readable_info: If False, a name unknown to IMachine is searched among the guest
         properties instead of the names of showvminfo.
-        :return: Value of the parameter or None if there is no such parameter.
+        :return: Value of the parameter or None if the machine has no such parameter or it is not known.
         """
         sources = (self.get_parameters, self._get_settings if machine_readable_info else self.get_guest_properties)
         for read in sources:
@@ -245,7 +261,8 @@ class Info:
         if self.is_inaccessible():
             print(f"[red]|INFO|{self.name or self.vm_id}| Unable to determine virtual machine status")
             return False
-        return self.machine.state == self._api.constants().MachineState_Running
+        with self._errors("read the state"):
+            return self.machine.state == self._api.constants().MachineState_Running
 
     def get_logged_user(self) -> Optional[str]:
         """
@@ -281,10 +298,11 @@ class Info:
 
     def _errors(self, action: str):
         """
-        Raise the API errors of a block as exceptions of this package.
+        Raise the API errors of a block as VirtualMachinException.
         :param action: What the block does, e.g. 'read the guest properties'.
         """
-        return self._api.errors(f"[red]|ERROR|{self.name or self.vm_id}| Unable to {action}")
+        # vm_id and not name: reading the name may be the very thing that fails
+        return self._api.errors(f"[red]|ERROR|{self.vm_id}| Unable to {action}", VirtualMachinException)
 
     def _get_config_path(self) -> str:
         """
@@ -303,7 +321,8 @@ class Info:
         """
         if self.is_inaccessible():
             return []
-        return [group.strip() for group in self._api.array(self.machine, 'groups')]
+        with self._errors("read the groups"):
+            return [group.strip() for group in self._api.array(self.machine, 'groups')]
 
     def _get_settings(self) -> dict:
         """

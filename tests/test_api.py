@@ -103,3 +103,45 @@ def test_failed_start_reports_its_reason(manager):
     manager.getSessionObject.return_value.unlockMachine.side_effect = ApiError('The session is not locked')
     with pytest.raises(VirtualMachinException, match='No such interface'):
         VirtualMachine('vm').run(headless=True)
+
+
+@pytest.mark.parametrize('state, raises', [(6, True), (11, False)])
+def test_stop_of_a_machine_that_goes_down_on_its_own(manager, state, raises):
+    """Stopping counts as an online state, but it is what stop() is called for."""
+    machine = manager.getVirtualBox().findMachine.return_value
+    machine.state = state
+    manager.openMachineSession.return_value.console.powerDown.side_effect = ApiError('is being powered down')
+    if raises:
+        with pytest.raises(VirtualMachinException, match='is being powered down'):
+            VirtualMachine('vm').stop()
+    else:
+        VirtualMachine('vm').stop(wait_until_shutdown=False)
+
+
+@pytest.mark.parametrize('state', [6, 11])
+def test_machine_that_is_not_ready_is_not_taken_for_a_started_one(manager, state):
+    machine = manager.getVirtualBox().findMachine.return_value
+    machine.state = state
+    machine.launchVMProcess.side_effect = ApiError('The machine is already locked by a session')
+    with pytest.raises(VirtualMachinException, match='already locked'):
+        VirtualMachine('vm').run()
+
+
+@pytest.mark.parametrize('answered', [(), ('accessible',), ('accessible', 'state')])
+@pytest.mark.parametrize('call', [
+    lambda vm: vm.run(), lambda vm: vm.stop(), lambda vm: vm.shutdown(), lambda vm: vm.wait_until_shutdown(),
+    lambda vm: vm.move_to('dir'), lambda vm: (vm.power_status(), vm.name), lambda vm: vm.get_group_name(),
+    lambda vm: vm.get_logged_user(), lambda vm: vm.network.get_ip(), lambda vm: vm.snapshot.get_snapshots_info(),
+    lambda vm: vm.get_info(machine_readable=True), lambda vm: vm.storage.remove_dvd_images(),
+])
+def test_errors_of_a_machine_have_the_type_of_the_package(manager, call, answered):
+    """VirtualBox may stop answering at any moment, also between two reads."""
+    class DeadMachine:
+        def __getattr__(self, name):
+            if name in answered:
+                return 1
+            raise ApiError('RPC server is unavailable')
+
+    manager.getVirtualBox().findMachine.return_value = DeadMachine()
+    with pytest.raises(VirtualMachinException, match='RPC server is unavailable'):
+        call(VirtualMachine('00000000-0000-0000-0000-000000000000'))

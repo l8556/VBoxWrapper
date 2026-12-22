@@ -50,10 +50,11 @@ class Storage(MachinePart):
                     machine.unmountMedium(attachment.controller, attachment.port, attachment.device, True)
 
         for image in self._api.array(self._api.vbox(), 'DVDImages'):
-            if image.id in uuids:
-                try:
-                    with self._errors(f"remove the DVD image {image.location}"):
+            try:
+                with self._errors("remove a DVD image"):
+                    if image.id in uuids:
                         image.close()
-                except VirtualMachinException as error:
-                    # a snapshot or another machine still uses the image
-                    print(f"[yellow]|WARNING|{self.name}| {error}")
+            except VirtualMachinException as error:
+                # A snapshot or another machine still uses the image, or it is an image of another
+                # machine and has just been removed.
+                print(f"[yellow]|WARNING|{self.name}| {error}")

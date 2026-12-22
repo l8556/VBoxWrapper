@@ -44,6 +44,14 @@ class MachinePart:
             raise VirtualMachinException(f"[red]|ERROR| The Virtual Machine {self.name} not exists.")
         return machine
 
+    def _state(self) -> int:
+        """
+        Read the state of the machine.
+        :return: Value of the MachineState enum.
+        """
+        with self._errors("read the state of the virtual machine"):
+            return self.machine.state
+
     def _error(self, action: str) -> str:
         """
         Build the message of a failed action.

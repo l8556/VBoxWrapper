@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
+import codecs
 import ntpath
 import shlex
 import time
 from collections import deque
 from contextlib import contextmanager, nullcontext, suppress
 from os import makedirs
-from os.path import abspath, dirname, exists, isdir
+from os.path import abspath, dirname, exists, isdir, join
 from subprocess import CompletedProcess
 from typing import Callable
 from uuid import uuid4
@@ -87,7 +88,9 @@ class FileUtils:
             constants = self._api.constants()
             if isdir(source):
                 self._create_dir(guest_session, remote_path)
-                progress = guest_session.directoryCopyToGuest(source, remote_path, [
+                # The separator after the source asks for its contents. Without it VirtualBox puts the
+                # directory itself into a destination that ends with a separator.
+                progress = guest_session.directoryCopyToGuest(join(source, ''), remote_path, [
                     constants.DirectoryCopyFlag_CopyIntoExisting,
                     constants.DirectoryCopyFlag_Recursive,
                     # without the flag the files behind the links are left out silently
@@ -113,7 +116,9 @@ class FileUtils:
             constants = self._api.constants()
             if self._is_guest_directory(guest_session, remote_path):
                 makedirs(destination, exist_ok=True)
-                progress = guest_session.directoryCopyFromGuest(remote_path, destination, [
+                # The separator after the source asks for its contents, see copy_to
+                contents = remote_path if remote_path.endswith(('/', '\\')) else f'{remote_path}/'
+                progress = guest_session.directoryCopyFromGuest(contents, destination, [
                     constants.DirectoryCopyFlag_CopyIntoExisting,
                     constants.DirectoryCopyFlag_Recursive,
                 ])
@@ -168,6 +173,8 @@ class FileUtils:
         :param stdin: Text fed to the standard input of the command, which is closed afterwards.
         Keeps secrets out of the command line of the guest, where any user could read them.
         :return: A `CompletedProcess` object containing the command, return code, stdout, and stderr.
+        The output is read as UTF-8, while the shells of Windows write in the OEM code page, so other
+        letters than the English ones are lost there unless the command switches its output to UTF-8.
         """
         return self._perform(command, "run the command", lambda guest_session, _: self._execute(
             guest_session, command, shell, stdout, stderr, wait_stdout, status_bar, max_stdout_lines, env, stdin
@@ -375,16 +382,21 @@ class FileUtils:
         """
         constants = self._api.constants()
         out_chunks, err_chunks = [], []
+        # A read may end in the middle of a character, the decoders keep its bytes for the next one.
+        new_decoder = codecs.getincrementaldecoder('utf-8')
+        out_decoder, err_decoder = new_decoder('replace'), new_decoder('replace')
         # A command producing megabytes of log is read in tens of thousands of chunks, so the
         # chunks are joined once at the end instead of growing a single string, and the status bar
         # is fed from the last lines only instead of from the whole collected output.
         recent_lines = deque(maxlen=max(max_stdout_lines, 1))
         unfinished_line = ''
 
-        with Console().status(f'[cyan]Exec command:{command}') if status_bar else nullcontext() as status:
+        title = Text(self._printable(f'Exec command:{command}'), style='cyan')
+        with Console().status(title) if status_bar else nullcontext() as status:
             while True:
-                out_chunk = self._read_stream(process, self._STDOUT_HANDLE) if wait_stdout else ''
-                err_chunk = self._read_stream(process, self._STDERR_HANDLE) if wait_stdout else ''
+                out_data = self._read_stream(process, self._STDOUT_HANDLE) if wait_stdout else b''
+                err_data = self._read_stream(process, self._STDERR_HANDLE) if wait_stdout else b''
+                out_chunk, err_chunk = out_decoder.decode(out_data), err_decoder.decode(err_data)
 
                 if out_chunk:
                     out_chunks.append(out_chunk)
@@ -393,18 +405,17 @@ class FileUtils:
                             unfinished_line = self._collect_lines(
                                 recent_lines, unfinished_line, out_chunk
                             )
-                            status.update(
-                                Text(self._recent_output(recent_lines, unfinished_line), style='cyan')
-                            )
+                            recent_output = self._recent_output(recent_lines, unfinished_line)
+                            status.update(Text(self._printable(recent_output), style='cyan'))
                         else:
-                            self._OUTPUT_CONSOLE.print(out_chunk, end='')
+                            self._OUTPUT_CONSOLE.print(self._printable(out_chunk), end='')
 
                 if err_chunk:
                     err_chunks.append(err_chunk)
                     if stderr:
-                        self._OUTPUT_CONSOLE.print(err_chunk, end='', style='red')
+                        self._OUTPUT_CONSOLE.print(self._printable(err_chunk), end='', style='red')
 
-                if out_chunk or err_chunk:
+                if out_data or err_data:
                     continue
 
                 if process.status not in self._running_statuses():
@@ -413,7 +424,21 @@ class FileUtils:
                 # the loop spins thousands of times a second and burns a core of the host for the
                 # whole run of the command.
                 process.waitFor(constants.ProcessWaitForFlag_Terminate, self._READ_TIMEOUT)
+        out_chunks.append(out_decoder.decode(b'', final=True))
+        err_chunks.append(err_decoder.decode(b'', final=True))
         return ''.join(out_chunks), ''.join(err_chunks)
+
+    @classmethod
+    def _printable(cls, text: str) -> str:
+        """
+        Replace the characters the output cannot show.
+        An output redirected on Windows has the ANSI encoding. A single character missing from it fails
+        not only this print but all the next ones, as rich keeps the text it could not write.
+        :param text: Text to print.
+        :return: Text that is safe to print.
+        """
+        encoding = cls._OUTPUT_CONSOLE.encoding
+        return text.encode(encoding, 'replace').decode(encoding)
 
     @staticmethod
     def _collect_lines(recent_lines: deque, unfinished_line: str, chunk: str) -> str:
@@ -442,18 +467,18 @@ class FileUtils:
         lines = [*recent_lines, unfinished_line] if unfinished_line else list(recent_lines)
         return '\n'.join(lines[-recent_lines.maxlen:])
 
-    def _read_stream(self, process, handle: int) -> str:
+    def _read_stream(self, process, handle: int) -> bytes:
         """
         Read the data waiting on one of the output streams of a guest process.
         :param process: IGuestProcess to read.
         :param handle: Stream to read, 1 for the standard output and 2 for the standard error.
-        :return: Decoded data, empty when the stream has nothing to give.
+        :return: Data, empty when the stream has nothing to give.
         """
         try:
             data = process.read(handle, self._READ_SIZE, self._READ_TIMEOUT)
         except self._api.manager().oXcptClass:  # reading a closed stream raises
-            return ''
-        return bytes(data).decode('utf-8', errors='replace') if data else ''
+            return b''
+        return bytes(data) if data else b''
 
     def _default_env(self) -> dict:
         """
@@ -525,13 +550,13 @@ class FileUtils:
             return process.exitCode
         return process.exitCode or 1
 
-    @staticmethod
-    def _failed(command: str, message: str) -> CompletedProcess:
+    @classmethod
+    def _failed(cls, command: str, message: str) -> CompletedProcess:
         """
         Report a failed operation the same way a finished process is reported.
         :param command: Operation that has failed.
         :param message: Message describing the failure.
         :return: CompletedProcess with a non zero return code.
         """
-        print(message, style='red', markup=False)
+        print(cls._printable(message), style='red', markup=False)
         return CompletedProcess(command, returncode=1, stdout='', stderr=message)

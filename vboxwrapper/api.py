@@ -77,14 +77,15 @@ class VboxApi:
         """
         try:
             from vboxapi import VirtualBoxManager, __file__ as bindings
+            manager = VirtualBoxManager()  # imports pywin32 or xpcom
         except ImportError as error:
             raise VboxException(
-                "[red]|ERROR| The VirtualBox API bindings (vboxapi) are not installed. "
-                "Install VirtualBox and add the bindings with the 'api' extra of this package, "
-                "e.g. 'vboxwrapper[api]'."
+                f"[red]|ERROR| The VirtualBox API bindings (vboxapi) are not installed: {error}. "
+                "Install VirtualBox and add the bindings: with uv by the 'api' extra of this package, "
+                "'vboxwrapper[api]', with pip by 'pip install \"vboxapi @ git+https://github.com/l8556/"
+                "VBoxWrapper.git#subdirectory=vendor/vboxapi\"'."
             ) from error
 
-        manager = VirtualBoxManager()
         cls.__warn_outdated_bindings(Path(bindings).parent, Path(manager.getSdkDir()))
         return manager
 
@@ -102,7 +103,9 @@ class VboxApi:
         if current.is_file() and not filecmp.cmp(current, bindings / constants, shallow=False):
             warnings.warn(
                 "The VirtualBox API bindings (vboxapi) were built from another version of VirtualBox. "
-                "Rebuild them: uv sync --extra api --reinstall-package vboxapi",
+                "Rebuild them with 'uv sync --extra api --reinstall-package vboxapi' in a checkout of vboxwrapper, "
+                "with 'uv cache clean vboxapi' and 'uv sync --reinstall-package vboxapi' in another project, "
+                "with 'pip install --force-reinstall --no-deps' and the source of vboxapi for pip.",
                 RuntimeWarning,
                 stacklevel=5
             )

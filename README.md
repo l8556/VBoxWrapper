@@ -31,7 +31,7 @@ when the bindings are missing.
 ### Using pip
 
 ```bash
-pip install "C:/Program Files/Oracle/VirtualBox/sdk/installer/python/vboxapi"
+pip install "vboxapi @ git+https://github.com/l8556/VBoxWrapper.git#subdirectory=vendor/vboxapi"
 pip install git+https://github.com/l8556/VBoxWrapper.git
 ```
 
@@ -40,7 +40,7 @@ pip install git+https://github.com/l8556/VBoxWrapper.git
 ```bash
 git clone https://github.com/l8556/VBoxWrapper.git
 cd VBoxWrapper
-pip install .
+pip install ./vendor/vboxapi .
 ```
 
 ### Development environment with uv
@@ -56,13 +56,26 @@ or `VBOX_INSTALL_PATH`), so a plain `uv sync` is enough on a machine without
 VirtualBox.
 
 The bindings are a copy of the SDK, so they have to be rebuilt after every
-upgrade of VirtualBox. `uv sync --extra api` does it on its own when VirtualBox
-is in its default directory. In a project that installs this package from git,
-or with VirtualBox in another directory, ask for it (a `RuntimeWarning` at
-the first call tells that the bindings are outdated):
+upgrade of VirtualBox; a `RuntimeWarning` at the first call tells that they are
+outdated. In a checkout of this repository `uv sync --extra api` rebuilds them
+on its own when VirtualBox is in its default directory. To ask for it:
 
 ```bash
 uv sync --extra api --reinstall-package vboxapi
+```
+
+In a project that installs this package from git, uv keeps the built bindings
+in its cache, so they have to be removed from there first:
+
+```bash
+uv cache clean vboxapi
+uv sync --reinstall-package vboxapi
+```
+
+With pip:
+
+```bash
+pip install --force-reinstall --no-deps "vboxapi @ git+https://github.com/l8556/VBoxWrapper.git#subdirectory=vendor/vboxapi"
 ```
 
 ## Quick Start
@@ -80,25 +93,24 @@ print("Available VMs:", vms)
 # Get a VM instance
 vm = VirtualMachine("your-vm-name")
 
-# Start the VM
-vm.run()
-
 # Take a snapshot
 vm.snapshot.take("before-update")
-# ... perform some operations ...
 
-# Revert to snapshot
-vm.snapshot.restore("before-update")
-
-# Configure network
+# Configure network, the VM has to be powered off
 vm.network.set_adapter(
     turn=True,
     adapter_number=1,
     connect_type='bridged',
     adapter_name="MyNetwork"
 )
-# Shutdown the VM
-vm.shutdown()
+
+# Start the VM
+vm.run()
+# ... perform some operations ...
+
+# Power off the VM and revert to the snapshot
+vm.stop()
+vm.snapshot.restore("before-update")
 ```
 
 ## Architecture
@@ -115,8 +127,9 @@ vm.shutdown()
   does not have loaded.
 - `FileUtils`: commands and files inside the guest.
 
-An operation refused by VirtualBox raises `VboxException`, and
-`VirtualMachinException`, which is a kind of it, when it is about one machine.
+An operation on a machine refused by VirtualBox raises
+`VirtualMachinException`. It is a kind of `VboxException`, which is raised when
+VirtualBox itself does not answer or its bindings are missing.
 The message holds the text VirtualBox gives. `FileUtils` does not raise: it
 returns a `CompletedProcess` with the return code and the text in `stderr`.
 
@@ -194,7 +207,8 @@ to control it:
 - `power_status()`: Check the power status of the virtual machine.
 - `get_os_type()`: Retrieve the operating system type of the virtual machine.
 - `get_info(machine_readable=False)`: Get the guest properties as text, or the
-  main settings under the names of `VBoxManage showvminfo --machinereadable`.
+  main settings under the names of `VBoxManage showvminfo --machinereadable`,
+  the known ones are listed in `info/parameters.py`.
 - `get_parameter(name)`: Get one property or setting, e.g. `VMState`,
   `CfgFile` or `bridgeadapter1`.
 

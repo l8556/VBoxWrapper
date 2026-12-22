@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+import io
+import os
+import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -27,9 +30,9 @@ def files() -> FileUtils:
     return FileUtils('vm', username='user', password='secret', os_type='linux')
 
 
-def process(stdout: bytes = b'', exit_code: int = 0) -> MagicMock:
-    """A guest process that has finished and left its output to read."""
-    chunks = {1: [stdout], 2: []}
+def process(*stdout: bytes, exit_code: int = 0) -> MagicMock:
+    """A guest process that has finished and left its output to read in the given chunks."""
+    chunks = {1: list(reversed(stdout)), 2: []}
     return MagicMock(
         status='ProcessStatus_TerminatedNormally',
         exitCode=exit_code,
@@ -75,11 +78,13 @@ class TestLogin:
 
 
 class TestCopy:
-    def test_directory_goes_into_the_existing_one(self, guest, files, tmp_path):
-        assert files.copy_to(str(tmp_path), '/tmp/new/dir').returncode == 0
-        assert guest.session.directoryCreate.call_args.args[0] == '/tmp/new/dir'
+    @pytest.mark.parametrize('remote_path', ['/tmp/new/dir', '/tmp/new/dir/'])
+    def test_directory_goes_into_the_existing_one(self, guest, files, tmp_path, remote_path):
+        assert files.copy_to(str(tmp_path), remote_path).returncode == 0
+        assert guest.session.directoryCreate.call_args.args[0] == remote_path
         source, destination, flags = guest.session.directoryCopyToGuest.call_args.args
-        assert (source, destination) == (str(tmp_path), '/tmp/new/dir')
+        # without the separator the directory itself is put into a destination that ends with one
+        assert (source, destination) == (f'{tmp_path}{os.sep}', remote_path)
         assert {'DirectoryCopyFlag_CopyIntoExisting', 'DirectoryCopyFlag_Recursive'} <= set(flags)
 
     @pytest.mark.parametrize('is_directory', [True, False])
@@ -88,7 +93,7 @@ class TestCopy:
         destination = tmp_path / 'a' / 'b'
         assert files.copy_from('/tmp/x', str(destination)).returncode == 0
         copy = guest.session.directoryCopyFromGuest if is_directory else guest.session.fileCopyFromGuest
-        assert copy.call_args.args[:2] == ('/tmp/x', str(destination))
+        assert copy.call_args.args[:2] == ('/tmp/x/' if is_directory else '/tmp/x', str(destination))
         assert (destination if is_directory else destination.parent).is_dir()
 
     def test_missing_guest_path_is_reported(self, guest, files, tmp_path):
@@ -115,6 +120,8 @@ class TestCreateDir:
         assert files.create_dir("/tmp/it's").returncode == returncode
         assert guest.session.processCreate.call_count == runs
         assert guest.createSession.call_count == 1
+        if runs:
+            assert guest.session.processCreate.call_args.args[1][-1] == '''mkdir -p -- '/tmp/it'"'"'s\''''
 
 
 class TestRunCmd:
@@ -126,6 +133,19 @@ class TestRunCmd:
         executable, arguments, _, environment, _, _ = guest.session.processCreate.call_args.args
         assert (executable, arguments) == ('/bin/bash', ['bash', '-l', '-c', 'ls'])
         assert {'A=1', 'HOME=/home/user'} <= set(environment)
+
+    @pytest.mark.parametrize('status_bar', [True, False])
+    def test_output_the_console_cannot_show(self, guest, files, monkeypatch, status_bar):
+        monkeypatch.setattr(sys, 'stdout', io.TextIOWrapper(io.BytesIO(), encoding='cp1251'))
+        for output in ('✔ done [/x]', 'plain'):
+            guest.session.processCreate.return_value = process(output.encode())
+            result = files.run_cmd("grep '[/a]' ✔", status_bar=status_bar)
+            assert (result.returncode, result.stdout) == (0, output)
+
+    def test_character_cut_between_two_reads(self, guest, files):
+        data = 'привет'.encode()
+        guest.session.processCreate.return_value = process(data[:1], data[1:5], data[5:], b'\xd0')
+        assert files.run_cmd('ls').stdout == 'привет\ufffd'
 
     @pytest.mark.parametrize('shell, executable, arguments', [
         (None, 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', ['powershell.exe', '-Command', 'x']),

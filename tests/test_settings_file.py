@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
-"""Machines VirtualBox does not know are read from their .vbox file."""
+"""The .vbox file: read for the machines VirtualBox does not know, left to VirtualBox for the others."""
+from unittest.mock import MagicMock, PropertyMock
+
 import pytest
 from conftest import ApiError
 from vboxwrapper import VirtualMachine
@@ -56,16 +58,56 @@ def test_file_of_a_registered_machine_is_left_to_virtualbox(manager, settings):
     machine.return_value.settingsFilePath = str(settings)
     machine.return_value.accessible = True
     storage = VirtualMachine('vm').storage
-    images = [type('Image', (), {'id': uuid, 'location': '', 'close': lambda self: closed.append(self.id)})()
-              for uuid in ('33', '44', '55')]
-    closed = []
-    manager.getVirtualBox().DVDImages = images
+    images = [MagicMock(id=uuid) for uuid in ('33', '44', '55')]
+    images[0].close.side_effect = ApiError('still attached to 1 virtual machines')
+    removed_meanwhile = MagicMock()
+    type(removed_meanwhile).id = PropertyMock(side_effect=ApiError('The object is not ready'))
+    manager.getVirtualBox().DVDImages = [removed_meanwhile, *images]
     manager.openMachineSession.return_value.machine.mediumAttachments = []
 
     storage.remove_dvd_images()
 
-    assert closed == ['33', '44']
+    assert [image.close.called for image in images] == [True, True, False]
     assert settings.read_text(encoding='utf-8') == SETTINGS
+
+
+def test_registered_file_replaces_the_one_known_before(manager, settings, tmp_path):
+    """The old copy of the machine is still on the disk, its snapshots are not the ones to read."""
+    vm = VirtualMachine('vm', config_path=str(settings))
+    new = tmp_path / 'new' / 'vm.vbox'
+
+    def register(_machine) -> None:
+        manager.getVirtualBox().findMachine.side_effect = None
+        manager.getVirtualBox().findMachine.return_value.settingsFilePath = str(new)
+
+    manager.getVirtualBox().registerMachine.side_effect = register
+    vm.register(str(new))
+    assert vm.info.config_path == str(new)
+
+
+def test_move_leaves_the_given_copy_alone(manager, tmp_path):
+    """The caller works with a copy of the machine, VirtualBox moves the one it has loaded."""
+    for name in ('live', 'copy', 'new'):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / 'vm.vdi').write_text(name)
+        (tmp_path / name / 'vm.vbox').write_text(SETTINGS)
+    (tmp_path / 'live' / 'notes.txt').write_text('live')
+    (tmp_path / 'live' / 'vm.vdi').unlink()  # moved by VirtualBox
+
+    machine = manager.getVirtualBox().findMachine.return_value
+    machine.state, machine.settingsFilePath = 1, str(tmp_path / 'live' / 'vm.vbox')
+
+    def move(_directory, _type):
+        machine.settingsFilePath = str(tmp_path / 'new' / 'vm.vbox')
+        return MagicMock(completed=True, resultCode=0)
+
+    manager.openMachineSession.return_value.machine.moveTo.side_effect = move
+    vm = VirtualMachine('vm', config_path=str(tmp_path / 'copy' / 'vm.vbox'))
+    vm.move_to(str(tmp_path), move_remaining_files=True, delete_old_directory=True)
+
+    assert (tmp_path / 'new' / 'vm.vdi').read_text() == 'new'
+    assert (tmp_path / 'new' / 'notes.txt').read_text() == 'live'
+    assert (tmp_path / 'copy' / 'vm.vdi').exists() and not (tmp_path / 'live').exists()
 
 
 def test_unregistered_machine_without_a_file(settings):

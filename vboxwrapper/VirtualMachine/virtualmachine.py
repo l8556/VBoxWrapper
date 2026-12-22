@@ -50,9 +50,10 @@ class VirtualMachine(MachinePart):
         Start the virtual machine.
         :param headless: True to start in headless mode, False otherwise.
         """
-        state = self.machine.state
-        if self._api.is_online(state):
-            return print(f"[red]|INFO|{self.name}| VirtualMachine already is {self._api.state_name(state).lower()}")
+        # Any other online state, such as Paused or Stopping, is left to VirtualBox to refuse: the machine
+        # is not going to be ready, so the caller must not take it for a started one.
+        if self._state() == self._api.constants().MachineState_Running:
+            return print(f"[red]|INFO|{self.name}| VirtualMachine already is running")
 
         print(f"[green]|INFO|{self.name}| Starting VirtualMachine")
         action = "start VirtualMachine"
@@ -68,7 +69,7 @@ class VirtualMachine(MachinePart):
         """
         Ask the guest OS to shut down by pressing the ACPI power button.
         """
-        state = self.machine.state
+        state = self._state()
         if not self._api.is_online(state):
             return print(
                 f"[red]|ERROR|{self.name}| VirtualMachine already is powered off "
@@ -87,7 +88,7 @@ class VirtualMachine(MachinePart):
         has shut down completely before returning. If False, it returns immediately after sending the poweroff command.
         :return: None
         """
-        state = self.machine.state
+        state = self._state()
         if self._api.is_online(state):
             print(f"[green]|INFO|{self.name}| Shutting down the virtual machine")
             self._power_down()
@@ -111,13 +112,14 @@ class VirtualMachine(MachinePart):
                     # The machine is between two states, it has no console to power it off with.
                     return print(
                         f"[yellow]|WARNING|{self.name}| No console on session "
-                        f"(state: {self._api.state_name(self.machine.state)}); skip powerDown"
+                        f"(state: {self._api.state_name(self._state())}); skip powerDown"
                     )
                 self._api.wait_progress(session.console.powerDown(), self._error(action))
         except VboxException:
-            if self._api.is_online(self.machine.state):
+            state = self._state()
+            if self._api.is_online(state) and state != self._api.constants().MachineState_Stopping:
                 raise
-            print(f"[green]|INFO|{self.name}| VirtualMachine already is powered off.")
+            print(f"[green]|INFO|{self.name}| VirtualMachine powers off on its own.")
 
     def wait_until_shutdown(self, timeout: int = 120, interval: int = 1) -> bool:
         """
@@ -132,10 +134,11 @@ class VirtualMachine(MachinePart):
         unlocked = self._api.constants().SessionState_Unlocked
         deadline = time.monotonic() + timeout
 
-        while self._api.is_online(self.machine.state) or self.machine.sessionState != unlocked:
-            if time.monotonic() >= deadline:
-                return False
-            time.sleep(interval)
+        with self._errors("wait until the virtual machine is off"):
+            while self._api.is_online(self.machine.state) or self.machine.sessionState != unlocked:
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(interval)
 
         print(f"[green]|INFO|{self.name}| Is Power Off.")
         return True
@@ -278,7 +281,7 @@ class VirtualMachine(MachinePart):
         with self._errors(f"register virtual machine {vbox_file_path}"):
             vbox = self._api.vbox()
             vbox.registerMachine(vbox.openMachine(vbox_file_path, ''))
-        self.info.refresh()
+        self.info.update_config_path()
         print(f"[green]|INFO|{self.name}| Virtual machine registered successfully: {vbox_file_path}")
 
     def move_to(self, dir: str, move_remaining_files: bool = False, delete_old_directory: bool = False) -> None:
@@ -290,12 +293,14 @@ class VirtualMachine(MachinePart):
         :param move_remaining_files: If True, automatically moves remaining files from old directory.
         :param delete_old_directory: If True, deletes old directory after moving (only if empty or after moving files).
         """
-        if self._api.is_online(self.machine.state):
+        if self._api.is_online(self._state()):
             raise VirtualMachinException(
                 f"[red]|ERROR|{self.name}| Virtual machine must be powered off before moving"
             )
 
-        old_dir = self.vm_dir
+        # Not vm_dir: it is the directory of the .vbox file given by the caller, which may be another copy
+        # of the machine, and its files would replace the moved ones.
+        old_dir = os.path.dirname(self.info.loaded_config_path)
         print(f"[cyan]|INFO|{self.name}| Moving virtual machine from {old_dir} to {dir}")
         action = f"move virtual machine to {dir}"
         with self._settings(action) as machine:

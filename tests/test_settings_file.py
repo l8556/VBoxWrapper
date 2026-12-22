@@ -110,6 +110,27 @@ def test_move_leaves_the_given_copy_alone(manager, tmp_path):
     assert (tmp_path / 'copy' / 'vm.vdi').exists() and not (tmp_path / 'live').exists()
 
 
+def test_files_that_cannot_be_moved_stay(manager, tmp_path, monkeypatch, capsys):
+    for name in ('old', 'new'):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / 'vm.vbox').write_text(SETTINGS)
+    (tmp_path / 'old' / 'notes.txt').write_text('old')
+    machine = manager.getVirtualBox().findMachine.return_value
+    machine.state, machine.settingsFilePath = 1, str(tmp_path / 'old' / 'vm.vbox')
+
+    def move(_directory, _type):
+        machine.settingsFilePath = str(tmp_path / 'new' / 'vm.vbox')
+        return MagicMock(completed=True, resultCode=0)
+
+    manager.openMachineSession.return_value.machine.moveTo.side_effect = move
+    monkeypatch.setattr('shutil.move', MagicMock(side_effect=PermissionError('in use')))
+    VirtualMachine('vm').move_to(str(tmp_path), move_remaining_files=True, delete_old_directory=True)
+
+    assert (tmp_path / 'old' / 'notes.txt').read_text() == 'old'
+    printed = capsys.readouterr().out
+    assert 'Could not move notes.txt: in use' in printed and '2 files are left' in printed
+
+
 def test_unregistered_machine_without_a_file(settings):
     vm = VirtualMachine('vm')
     assert vm.info.config_path is None and vm.vm_dir is None

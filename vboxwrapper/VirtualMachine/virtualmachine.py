@@ -280,7 +280,7 @@ class VirtualMachine(MachinePart):
 
         with self._errors(f"register virtual machine {vbox_file_path}"):
             vbox = self._api.vbox()
-            vbox.registerMachine(vbox.openMachine(vbox_file_path, ''))
+            vbox.registerMachine(vbox.openMachine(os.path.abspath(vbox_file_path), ''))
         self.info.update_config_path()
         print(f"[green]|INFO|{self.name}| Virtual machine registered successfully: {vbox_file_path}")
 
@@ -304,7 +304,7 @@ class VirtualMachine(MachinePart):
         print(f"[cyan]|INFO|{self.name}| Moving virtual machine from {old_dir} to {dir}")
         action = f"move virtual machine to {dir}"
         with self._settings(action) as machine:
-            self._api.wait_progress(machine.moveTo(dir, 'basic'), self._error(action))
+            self._api.wait_progress(machine.moveTo(os.path.abspath(dir), 'basic'), self._error(action))
 
         self.info.update_config_path()
         print(f"[green]|INFO|{self.name}| Virtual machine moved successfully to {self.vm_dir}")

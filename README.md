@@ -138,14 +138,18 @@ returns a `CompletedProcess` with the return code and the text in `stderr`.
 Several machines can be driven at the same time, one thread per machine.
 VirtualBox keeps a single API connection for the whole process and every
 thread has to attach itself to it, which `vboxwrapper` does on first use.
-Two rules apply (with separate processes, e.g. a `ProcessPoolExecutor`,
-neither of them is needed, as every process gets a connection of its own):
+Two rules apply:
 
 - initialize the API in the main thread with `VboxApi.manager()` before the
   workers start, the connection breaks when the thread that opened it ends;
 - let every worker release its attachment through `VboxApi.thread_context()`
   (or `VboxApi.deinit_thread()`) and give it a machine of its own, as a
   machine accepts only one session at a time.
+
+With separate processes, e.g. a `ProcessPoolExecutor`, neither of them is
+needed, as every process gets a connection of its own. A forked process cannot
+get one: on Linux with Python older than 3.14 give the executor
+`mp_context=multiprocessing.get_context('spawn')`.
 
 ```python
 from concurrent.futures import ThreadPoolExecutor
@@ -207,8 +211,8 @@ to control it:
 - `power_status()`: Check the power status of the virtual machine.
 - `get_os_type()`: Retrieve the operating system type of the virtual machine.
 - `get_info(machine_readable=False)`: Get the guest properties as text, or the
-  main settings under the names of `VBoxManage showvminfo --machinereadable`,
-  the known ones are listed in `info/parameters.py`.
+  settings under the names of `VBoxManage showvminfo --machinereadable`, the few
+  left out are listed in `info/parameters.py`.
 - `get_parameter(name)`: Get one property or setting, e.g. `VMState`,
   `CfgFile` or `bridgeadapter1`.
 

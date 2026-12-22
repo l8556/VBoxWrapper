@@ -85,6 +85,8 @@ class VboxApi:
                 "'vboxwrapper[api]', with pip by 'pip install \"vboxapi @ git+https://github.com/l8556/"
                 "VBoxWrapper.git#subdirectory=vendor/vboxapi\"'."
             ) from error
+        except Exception as error:  # the class COM or XPCOM raises is not known before there is a manager
+            raise VboxException(f"[red]|ERROR| Unable to connect to VirtualBox: {error}") from error
 
         cls.__warn_outdated_bindings(Path(bindings).parent, Path(manager.getSdkDir()))
         return manager

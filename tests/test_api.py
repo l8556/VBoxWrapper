@@ -6,7 +6,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from conftest import ApiError
-from vboxwrapper import VboxApi, VboxException, VirtualMachine, VirtualMachinException
+from vboxwrapper import FileUtils, VboxApi, VboxException, VirtualMachine, VirtualMachinException
 
 
 def test_missing_bindings_are_reported(monkeypatch):
@@ -14,6 +14,13 @@ def test_missing_bindings_are_reported(monkeypatch):
     monkeypatch.setitem(sys.modules, 'vboxapi', None)
     with pytest.raises(VboxException, match='not installed'):
         VirtualMachine('vm').is_registered()
+
+
+def test_virtualbox_that_does_not_start_is_reported(manager):
+    sys.modules['vboxapi'].VirtualBoxManager = MagicMock(side_effect=ApiError('Server execution failed'))
+    with pytest.raises(VboxException, match='Unable to connect to VirtualBox: Server execution failed'):
+        VirtualMachine('vm').is_registered()
+    assert 'Server execution failed' in FileUtils('vm', 'user', 'secret', 'linux').run_cmd('ls').stderr
 
 
 @pytest.mark.parametrize('built, warns', [('old', True), ('new', False)])
@@ -44,6 +51,12 @@ class TestGetMachine:
 
 
 class TestSessions:
+    @pytest.mark.parametrize('session, sharing', [('shared_session', True), ('write_session', False)])
+    def test_lock(self, manager, session, sharing):
+        """Only a shared lock is given on a running machine, only the other one keeps others from the settings."""
+        with getattr(VboxApi, session)('machine'):
+            manager.openMachineSession.assert_called_once_with('machine', fPermitSharing=sharing)
+
     def test_changes_are_saved_and_the_machine_is_unlocked(self, manager):
         with VboxApi.write_session(MagicMock()) as machine:
             machine.CPUCount = 2

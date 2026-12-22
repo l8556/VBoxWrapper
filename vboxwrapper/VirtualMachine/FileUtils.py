@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 import codecs
 import ntpath
+import re
 import shlex
 import time
 from collections import deque
@@ -56,6 +57,15 @@ class FileUtils:
         'cmd': ('C:\\Windows\\System32\\cmd.exe', ['/q', '/c']),
         'bash': ('/bin/bash', ['-l', '-c']),
     }
+    # PowerShell joins everything after -Command into one script. Without this statement the output comes
+    # in the OEM code page of the guest, where the letters the page does not have are lost.
+    _POWERSHELL_UTF8 = '[Console]::OutputEncoding = [Text.Encoding]::UTF8;'
+    # Statements that have to stay the first ones of a script, after nothing but comments. An attribute,
+    # e.g. [CmdletBinding()], stands in front of param() and unlike a type has parentheses.
+    _POWERSHELL_HEADER = re.compile(
+        r'(?:\s|#[^\n]*|<#.*?#>)*+(?:param\s*\(|\[\s*[\w.]+\s*\(|using\s|(?:dynamicparam|begin|process|end)\s*\{)',
+        re.IGNORECASE | re.DOTALL
+    )
 
     def __init__(self, vm_id: str | VirtualMachine, username: str,  password: str, os_type: str = None):
         """
@@ -171,10 +181,12 @@ class FileUtils:
         The guest starts the command with a minimal environment, so a variable given here replaces
         the value of the guest instead of extending it.
         :param stdin: Text fed to the standard input of the command, which is closed afterwards.
-        Keeps secrets out of the command line of the guest, where any user could read them.
+        Keeps secrets out of the command line of the guest, where any user could read them. The guest
+        takes about 64 KB, a longer text is an error and has to be copied as a file.
         :return: A `CompletedProcess` object containing the command, return code, stdout, and stderr.
-        The output is read as UTF-8, while the shells of Windows write in the OEM code page, so other
-        letters than the English ones are lost there unless the command switches its output to UTF-8.
+        The output is read as UTF-8. PowerShell is switched to it, unless the command starts with param(), using
+        or begin/process/end. Such a command and cmd write in the OEM code page and lose other letters than
+        the English ones.
         """
         return self._perform(command, "run the command", lambda guest_session, _: self._execute(
             guest_session, command, shell, stdout, stderr, wait_stdout, status_bar, max_stdout_lines, env, stdin
@@ -313,7 +325,7 @@ class FileUtils:
         :return: CompletedProcess of the command.
         """
         constants = self._api.constants()
-        executable, arguments = self._get_run_cmd(shell, command)
+        executable, arguments = self._get_run_cmd(shell, command, has_input=stdin is not None)
         environment = [f'{name}={value}' for name, value in {**self._default_env(), **(env or {})}.items()]
         # Profile is honoured on Windows guests. Linux guests still get a minimal environment from
         # Guest Additions, so bash is started as a login shell (-l) and HOME/PATH are set explicitly.
@@ -351,13 +363,17 @@ class FileUtils:
         :param data: Text to write, a trailing newline is added when it is missing.
         """
         constants = self._api.constants()
-        payload = data if data.endswith('\n') else f'{data}\n'
-        process.write(
-            self._STDIN_HANDLE,
-            constants.ProcessInputFlag_EndOfFile,
-            payload.encode('utf-8'),
-            self._SESSION_TIMEOUT
+        payload = (data if data.endswith('\n') else f'{data}\n').encode('utf-8')
+        written = process.write(
+            self._STDIN_HANDLE, constants.ProcessInputFlag_EndOfFile, payload, self._SESSION_TIMEOUT
         )
+        if written < len(payload):
+            process.waitFor(constants.ProcessWaitForFlag_Terminate, 1000)  # a command that has ended takes nothing
+            if process.status in self._running_statuses():  # it would wait for the end of its input forever
+                raise VboxException(
+                    f"|ERROR|{self.name}| The guest took {written} of {len(payload)} bytes of the input, "
+                    f"copy a text of this size as a file"
+                )
 
     def _read_output(
             self,
@@ -383,7 +399,8 @@ class FileUtils:
         constants = self._api.constants()
         out_chunks, err_chunks = [], []
         # A read may end in the middle of a character, the decoders keep its bytes for the next one.
-        new_decoder = codecs.getincrementaldecoder('utf-8')
+        # PowerShell 2.0 puts a byte order mark in front of its output, 'utf-8-sig' drops it.
+        new_decoder = codecs.getincrementaldecoder('utf-8-sig')
         out_decoder, err_decoder = new_decoder('replace'), new_decoder('replace')
         # A command producing megabytes of log is read in tens of thousands of chunks, so the
         # chunks are joined once at the end instead of growing a single string, and the status bar
@@ -505,7 +522,7 @@ class FileUtils:
             'PATH': path,
         }
 
-    def _get_run_cmd(self, shell: str, command: str) -> tuple:
+    def _get_run_cmd(self, shell: str, command: str, has_input: bool = False) -> tuple:
         """
         Build the executable and the arguments running a command through a shell.
 
@@ -514,11 +531,17 @@ class FileUtils:
 
         :param shell: The shell to use for running the command.
         :param command: The command to run on the virtual machine.
+        :param has_input: True if text is going to be sent to the standard input of the command.
         :return: Tuple with the path of the shell and its arguments, argument 0 included.
         """
         requested = (shell or ('powershell' if self._is_windows_guest() else 'bash')).lower()
         for name, (executable, arguments) in self._SHELLS.items():
             if name in requested:
+                if name == 'powershell':
+                    if not has_input:  # PowerShell 2.0 (Windows 7 and older) does not exit before its input ends
+                        arguments = ['-InputFormat', 'none', *arguments]
+                    if not self._POWERSHELL_HEADER.match(command):
+                        arguments = [*arguments, self._POWERSHELL_UTF8]
                 return executable, [ntpath.basename(executable), *arguments, command]
 
         # An unknown shell is used as it is written, e.g. '/bin/sh -c'.

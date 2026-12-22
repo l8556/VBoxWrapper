@@ -30,8 +30,11 @@ class Constants(SimpleNamespace):
         return name
 
     @staticmethod
-    def all_values(_enum: str) -> dict:
-        return {'PoweredOff': 1, 'Running': 5, 'FirstOnline': 5, 'Stopping': 11}
+    def all_values(enum: str) -> dict:
+        return {
+            'MachineState': {'PoweredOff': 1, 'Running': 5, 'FirstOnline': 5, 'Stopping': 11},
+            'NATProtocol': {'UDP': 0, 'TCP': 1},
+        }.get(enum, {})
 
 
 @pytest.fixture

@@ -7,7 +7,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from conftest import ApiError
-from vboxwrapper import FileUtils
+from vboxwrapper import FileUtils, VirtualMachine
 
 STARTED = 'GuestSessionWaitResult_Start'
 
@@ -36,7 +36,8 @@ def process(*stdout: bytes, exit_code: int = 0) -> MagicMock:
     return MagicMock(
         status='ProcessStatus_TerminatedNormally',
         exitCode=exit_code,
-        read=lambda handle, _size, _timeout: chunks[handle].pop() if chunks[handle] else b''
+        read=lambda handle, _size, _timeout: chunks[handle].pop() if chunks[handle] else b'',
+        write=MagicMock(side_effect=lambda _handle, _flag, data, _timeout: len(data))
     )
 
 
@@ -78,6 +79,14 @@ class TestLogin:
 
 
 class TestCopy:
+    @pytest.mark.parametrize('code', [0, 1])
+    def test_file(self, guest, files, code):
+        guest.session.fileCopyToGuest.return_value = MagicMock(completed=True, resultCode=code, errorInfo=None)
+        assert files.copy_to(__file__, '/tmp/x').returncode == code
+        assert guest.session.fileCopyToGuest.call_args.args[:2] == (os.path.abspath(__file__), '/tmp/x')
+        assert guest.createSession.call_args.args[:2] == ('user', 'secret')
+        guest.session.close.assert_called_once_with()
+
     @pytest.mark.parametrize('remote_path', ['/tmp/new/dir', '/tmp/new/dir/'])
     def test_directory_goes_into_the_existing_one(self, guest, files, tmp_path, remote_path):
         assert files.copy_to(str(tmp_path), remote_path).returncode == 0
@@ -147,14 +156,100 @@ class TestRunCmd:
         guest.session.processCreate.return_value = process(data[:1], data[1:5], data[5:], b'\xd0')
         assert files.run_cmd('ls').stdout == 'привет\ufffd'
 
+    def test_byte_order_mark_is_not_output(self, guest, files):
+        guest.session.processCreate.return_value = process(b'\xef\xbb', b'\xbf7.1')
+        assert files.run_cmd('ls').stdout == '7.1'
+
     @pytest.mark.parametrize('shell, executable, arguments', [
-        (None, 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', ['powershell.exe', '-Command', 'x']),
+        (None, 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', [
+            'powershell.exe', '-InputFormat', 'none', '-Command',
+            '[Console]::OutputEncoding = [Text.Encoding]::UTF8;', 'x'
+        ]),
         ('cmd.exe', 'C:\\Windows\\System32\\cmd.exe', ['cmd.exe', '/q', '/c', 'x']),
         ('/bin/sh -c', '/bin/sh', ['sh', '-c', 'x']),
     ])
     def test_shells(self, guest, files, shell, executable, arguments):
         files.os_type = 'Windows 10'
         assert files._get_run_cmd(shell, 'x') == (executable, arguments)
+
+    def test_powershell_reads_the_given_input(self, guest, files):
+        files.os_type = 'Windows 10'
+        guest.session.processCreate.return_value = process()
+        files.run_cmd('$input', stdin='text')
+        assert '-InputFormat' not in guest.session.processCreate.call_args.args[1]
+
+    @pytest.mark.parametrize('command, first', [
+        ('param([switch]$Apply) 1', True), ('# help\n<# more #>\n[CmdletBinding()]\nparam($a)', True),
+        ('using namespace System.IO', True), ('begin { 1 } end { 2 }', True),
+        ('[OutputType([string])]\nparam($a)', True), ('# param($a)\n1', False),
+        ('<# a #>\n' * 40 + '1\nfunction f {\n<# b #>\nparam($a) }', False),
+        ('[Console]::Out', False), ('& { param($a) $a } 1', False), ('$param = 1', False),
+    ])
+    def test_powershell_statement_that_has_to_stay_first(self, files, command, first):
+        files.os_type = 'Windows 10'
+        arguments = files._get_run_cmd(None, command)[1]
+        assert (arguments[-2] == '-Command') is first and arguments[-1] == command
+
+    @pytest.mark.parametrize('status, code', [('Started', 1), ('TerminatedNormally', 0)])
+    def test_input_the_guest_does_not_take(self, guest, files, status, code):
+        """The rest of it is lost together with its end, so the command would never finish."""
+        cat = process()
+        cat.status, cat.write.side_effect = f'ProcessStatus_{status}', [65536]
+        guest.session.processCreate.return_value = cat
+        result = files.run_cmd('cat', stdin='x' * 70000)
+        assert result.returncode == code and ('65536 of 70001 bytes' in result.stderr) == bool(code)
+
+    def test_command_that_is_still_running(self, guest, files):
+        """Silence of the guest is not the end of the command."""
+        running = process('early '.encode(), exit_code=0)
+        running.status = 'ProcessStatus_Started'
+        chunks = [b'', b'late\n']
+
+        def wait(flag, _timeout):
+            if flag == 'ProcessWaitForFlag_Terminate':
+                running.read = lambda handle, _size, _wait: chunks.pop() if handle == 1 and chunks else b''
+                running.status = 'ProcessStatus_TerminatedNormally'
+
+        running.waitFor.side_effect = wait
+        guest.session.processCreate.return_value = running
+        assert files.run_cmd('make').stdout == 'early late'
+
+    def test_errors_are_kept_apart_from_the_output(self, guest, files, capsys):
+        chunks = {1: [b'out'], 2: [b'err']}
+        failed = process(exit_code=0)
+        failed.status = 'ProcessStatus_TerminatedAbnormally'
+        failed.read = lambda handle, _size, _timeout: chunks[handle].pop() if chunks[handle] else b''
+        guest.session.processCreate.return_value = failed
+        result = files.run_cmd('ls', stdout=False)
+        # a killed process has no exit code of its own, and 0 would look like a success
+        assert (result.returncode, result.stdout, result.stderr) == (1, 'out', 'err')
+        printed = capsys.readouterr().out
+        assert 'err' in printed and 'out' not in printed
+
+    def test_closed_stream_has_no_output(self, guest, files):
+        closed = process()
+        closed.read = MagicMock(side_effect=ApiError('VERR_BROKEN_PIPE'))
+        guest.session.processCreate.return_value = closed
+        assert files.run_cmd('true').returncode == 0
+
+    def test_status_bar_shows_the_last_lines(self, guest, files, monkeypatch):
+        shown = MagicMock()
+        monkeypatch.setattr(sys.modules[FileUtils.__module__], 'Console', shown)
+        guest.session.processCreate.return_value = process(b'1\r\n2\n3\n4', b'5\n')
+        assert files.run_cmd('ls', status_bar=True, max_stdout_lines=2).returncode == 0
+        updates = shown.return_value.status.return_value.__enter__.return_value.update.call_args_list
+        assert [str(update.args[0]) for update in updates] == ['3\n4', '3\n45']
+
+    def test_password_goes_through_the_standard_input(self, guest, capsys):
+        guest.session.processCreate.return_value = passwd = process()
+        VirtualMachine('vm').change_guest_password('new', username='user', password='old')
+        assert guest.session.processCreate.call_args.args[1][-1] == 'passwd user'
+        assert passwd.write.call_args.args[:3] == (0, 'ProcessInputFlag_EndOfFile', b'old\nnew\nnew\n')
+        assert 'is changed' in capsys.readouterr().out
+
+        guest.session.processCreate.return_value = process(exit_code=10)
+        VirtualMachine('vm').change_guest_password('new', username='user', password='old')
+        assert 'Unable to change' in capsys.readouterr().out
 
     def test_machine_that_is_off(self, manager, files):
         manager.getVirtualBox().findMachine.return_value.state = 1

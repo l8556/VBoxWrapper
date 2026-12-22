@@ -190,14 +190,14 @@ class Info:
     def get_parameter(self, parameter: str, machine_readable_info: bool = True) -> Optional[str]:
         """
         Get a specific parameter of the virtual machine.
-        :param parameter: Name of the parameter in any case: a property of IMachine, e.g. OSTypeId, or
-        a name used by `VBoxManage showvminfo --machinereadable`, e.g. VMState or bridgeadapter1. Only the
-        names listed in parameters.py are known, the rare ones (recording, serial ports, ...) are not.
-        :param machine_readable_info: If False, a name unknown to IMachine is searched among the guest
-        properties instead of the names of showvminfo.
+        :param parameter: Name of the parameter in any case: a name used by `VBoxManage showvminfo
+        --machinereadable`, e.g. VMState or bridgeadapter1, or else a property of IMachine, e.g. OSTypeId.
+        The names of showvminfo that are left out are listed in parameters.py.
+        :param machine_readable_info: If False, the guest properties are searched instead of the names
+        of showvminfo.
         :return: Value of the parameter or None if the machine has no such parameter or it is not known.
         """
-        sources = (self.get_parameters, self._get_settings if machine_readable_info else self.get_guest_properties)
+        sources = (self._get_settings if machine_readable_info else self.get_guest_properties, self.get_parameters)
         for read in sources:
             for name, value in read().items():
                 if name.lower() == parameter.lower():
@@ -207,7 +207,7 @@ class Info:
     def get_parameters(self) -> dict:
         """
         Get all machine parameters, generated from the properties the API exposes on IMachine.
-        Values are converted to strings.
+        Values are converted to strings, the password of the teleporter is left out.
         :return: Dictionary with parameter names and their values, empty if the machine is not registered.
         """
         machine = self.machine
@@ -216,6 +216,8 @@ class Info:
 
         parameters = {}
         for name in self._property_names(machine):
+            if name.lower() == 'teleporterpassword':
+                continue
             try:
                 value = getattr(machine, name)
             except self._api.manager().oXcptClass:  # some properties exist only in certain states

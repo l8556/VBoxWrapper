@@ -1,22 +1,16 @@
 # -*- coding: utf-8 -*-
+from ..VMExceptions import VirtualMachinException
+from ..console import console
+from .info import ConfigEditor, ConfigParser
+from .machine_part import MachinePart
 
-from .info import ConfigParser, ConfigEditor
-from ..commands import Commands
-from .info import Info
+print = console.print
 
 
-class Storage:
+class Storage(MachinePart):
     """
     Class to manage storage of a virtual machine.
     """
-    _cmd = Commands()
-
-    def __init__(self, info: Info):
-        self.info = info
-
-    @property
-    def name(self) -> str:
-        return self.info.name
 
     @property
     def config_parser(self) -> ConfigParser:
@@ -28,7 +22,38 @@ class Storage:
 
     @property
     def get_dvd_images(self) -> list[dict]:
+        """
+        Get the DVD images recorded in the machine, the ejected ones included.
+        They are read from the .vbox file: the API lists the images of the whole VirtualBox and does
+        not tell which machine an ejected image belongs to.
+        :return: List of dictionaries with uuid and location of DVD images.
+        """
         return self.config_parser.get_dvd_images()
 
     def remove_dvd_images(self, backup: bool = True) -> None:
-        self.config_editor.remove_dvd_images(backup=backup)
+        """
+        Eject the DVD images of the machine and forget them, the image files are kept.
+        VirtualBox holds the settings of a registered machine in memory and writes them over the .vbox
+        file, so the file is edited only while VirtualBox does not have the machine loaded from it.
+        :param backup: Whether to create a backup of the edited .vbox file.
+        """
+        if self.info.is_offline():
+            return self.config_editor.remove_dvd_images(backup=backup)
+
+        uuids = {image['uuid'] for image in self.get_dvd_images}
+        if not uuids:
+            return
+
+        with self._settings("eject the DVD images") as machine:
+            for attachment in self._api.array(machine, 'mediumAttachments'):
+                if attachment.medium is not None and attachment.medium.id in uuids:
+                    machine.unmountMedium(attachment.controller, attachment.port, attachment.device, True)
+
+        for image in self._api.array(self._api.vbox(), 'DVDImages'):
+            if image.id in uuids:
+                try:
+                    with self._errors(f"remove the DVD image {image.location}"):
+                        image.close()
+                except VirtualMachinException as error:
+                    # a snapshot or another machine still uses the image
+                    print(f"[yellow]|WARNING|{self.name}| {error}")

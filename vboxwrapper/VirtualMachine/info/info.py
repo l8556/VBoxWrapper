@@ -1,36 +1,37 @@
 # -*- coding: utf-8 -*-
 import re
-from os.path import basename, isfile, dirname
+from os.path import basename, dirname, isfile, normcase, realpath
 from typing import Optional
 
-from .vm_config import ConfigParser, ConfigEditor
 from ...api import VboxApi
-from ...commands import Commands
+from ...console import console
+from .parameters import read_parameters
+from .vm_config import ConfigEditor, ConfigParser
+
+print = console.print
 
 
 class Info:
     """
-    Class to get information about the virtual machine.
+    Class to find the virtual machine and to read its state.
     """
-    _cmd = Commands()
+
     _api = VboxApi
     _UUID_PATTERN = re.compile(
         r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
     )
-    # Machine states are reported by the API in CamelCase, VBoxManage uses these lowercase names.
-    _STATE_NAMES = {'PoweredOff': 'poweroff', 'AbortedSaved': 'abortedsaved'}
-    # Highest number of adapters supported by any chipset, used when the real limit is unavailable.
-    _MAX_NETWORK_ADAPTERS = 36
 
     def __init__(self, vm_id: str, config_path: str = None):
-        self.__vm_id = vm_id
+        """
+        :param vm_id: Virtual machine ID (name or uuid).
+        :param config_path: Path to the virtual machine configuration file.
+        """
+        self.vm_id = vm_id
         self.__vm_id_is_uuid = self._is_uuid(vm_id)
         self.__machine = None
         self.__name = None
         self.__uuid = None
-        self.__config_parser = None
         self.__config_path = None
-        self.__config_editor = None
         self.__default_vm_dir = None
         self.config_path = config_path
 
@@ -42,7 +43,7 @@ class Info:
         :return: IMachine object or None.
         """
         if self.__machine is None:
-            self.__machine = self._api.get_machine(self.__vm_id)
+            self.__machine = self._api.get_machine(self.vm_id)
         return self.__machine
 
     @property
@@ -50,14 +51,13 @@ class Info:
         """
         Get the name of the virtual machine.
         Lazily resolved on first access.
-        :return: Name of the virtual machine.
+        :return: Name of the virtual machine, None when only the UUID of the machine is known.
         """
         if self.__name is None:
-            machine = self.machine
-            if machine is not None:
-                self.__name = machine.name
-            elif not self.__vm_id_is_uuid:
-                self.__name = self.__vm_id
+            if not self.__vm_id_is_uuid:
+                self.__name = self.vm_id
+            elif not self.is_inaccessible():
+                self.__name = self.machine.name
         return self.__name
 
     @property
@@ -69,7 +69,7 @@ class Info:
         """
         if self.__uuid is None:
             if self.__vm_id_is_uuid:
-                self.__uuid = self.__vm_id
+                self.__uuid = self.vm_id
             elif self.machine is not None:
                 self.__uuid = str(self.machine.id).strip('{}')
         return self.__uuid
@@ -90,11 +90,7 @@ class Info:
         Get the config parser for the virtual machine configuration .vbox file.
         :return: Config parser for the virtual machine configuration .vbox file.
         """
-        if self.__config_parser is None:
-            if self.config_path is None:
-                raise ValueError("Config path is not found")
-            self.__config_parser = ConfigParser(self.config_path)
-        return self.__config_parser
+        return ConfigParser(self._get_config_path())
 
     @property
     def config_editor(self) -> ConfigEditor:
@@ -102,14 +98,10 @@ class Info:
         Get the config editor for the virtual machine configuration .vbox file.
         :return: Config editor for the virtual machine configuration .vbox file.
         """
-        if self.__config_editor is None:
-            if self.config_path is None:
-                raise ValueError("Config path is not found")
-            self.__config_editor = ConfigEditor(self.config_path)
-        return self.__config_editor
+        return ConfigEditor(self._get_config_path())
 
     @property
-    def config_path(self) -> str:
+    def config_path(self) -> Optional[str]:
         """
         Get the path to the virtual machine configuration .vbox file.
         :return: Path to the virtual machine configuration file.
@@ -150,9 +142,7 @@ class Info:
         :return: Directory of the virtual machine.
         """
         cfg_path = self.config_path
-        if cfg_path:
-            return dirname(cfg_path)
-        return None
+        return dirname(cfg_path) if cfg_path else None
 
     def is_inaccessible(self) -> bool:
         """
@@ -161,69 +151,61 @@ class Info:
         """
         return self.machine is None or not self.machine.accessible
 
+    def is_offline(self) -> bool:
+        """
+        Check if the settings are only available in the .vbox file: the machine is not registered or
+        is inaccessible, or the given file is not the one VirtualBox has loaded the machine from.
+        :return: True if the .vbox file has to be used instead of the API, False otherwise.
+        """
+        if self.is_inaccessible():
+            return True
+        loaded, given = self.machine.settingsFilePath, self.config_path
+        return normcase(realpath(loaded)) != normcase(realpath(given))
+
     def get(self, machine_readable: bool = False) -> str:
         """
-        Get information about the virtual machine.
-        :param machine_readable: If True, retrieves detailed information in machine-readable format, False otherwise.
-        :return: Information about the virtual machine.
+        Get information about the virtual machine as text.
+        :param machine_readable: If True, the settings of the machine under the names of
+        `VBoxManage showvminfo --machinereadable`, the guest properties otherwise.
+        :return: Lines with the names and the values, empty if the machine is not registered.
         """
-        if machine_readable:
-            return self._cmd.get_output(f"{self._cmd.showvminfo} {self.name} --machinereadable")
-        return self._cmd.get_output(f'{self._cmd.enumerate} {self.name}')
+        values = self._get_settings() if machine_readable else self.get_guest_properties()
+        return '\n'.join(f'{name}="{value}"' for name, value in values.items())
 
     def get_parameter(self, parameter: str, machine_readable_info: bool = True) -> Optional[str]:
         """
         Get a specific parameter of the virtual machine.
-        Parameters known to the API are read from it, the rest falls back to showvminfo.
-        :param parameter: Parameter to retrieve.
-        :param machine_readable_info: If True, retrieves detailed information in machine-readable format. False otherwise.
-        :return: Value of the parameter.
+        :param parameter: Name of the parameter in any case: a property of IMachine, e.g. OSTypeId, or
+        a name used by `VBoxManage showvminfo --machinereadable`, e.g. VMState or bridgeadapter1.
+        :param machine_readable_info: If False, a name unknown to IMachine is searched among the guest
+        properties instead of the names of showvminfo.
+        :return: Value of the parameter or None if there is no such parameter.
         """
-        param_lower = parameter.lower()
-        api_parameters = self.get_parameters()
-
-        for key, value in api_parameters.items():
-            if key.lower() == param_lower:
-                return value
-
-        for line in self.get(machine_readable=machine_readable_info).splitlines():
-            if line.lower().startswith(param_lower):
-                _, _, value = line.partition('=')
-                return value.replace('"', '').replace("'", '').strip()
+        sources = (self.get_parameters, self._get_settings if machine_readable_info else self.get_guest_properties)
+        for read in sources:
+            for name, value in read().items():
+                if name.lower() == parameter.lower():
+                    return value
         return None
 
     def get_parameters(self) -> dict:
         """
         Get all machine parameters, generated from the properties the API exposes on IMachine.
-        Values are converted to strings, enums are reported under their readable names.
-        Unknown showvminfo names still resolve via get_parameter fallback.
+        Values are converted to strings.
         :return: Dictionary with parameter names and their values, empty if the machine is not registered.
         """
         machine = self.machine
         if machine is None:
             return {}
 
-        return self._read_object(machine)
-
-    @classmethod
-    def _read_object(cls, obj, prefix: str = '') -> dict:
-        """
-        Read all properties of an API object.
-        :param obj: API object to read, None is skipped.
-        :param prefix: Prefix added to the parameter names.
-        :return: Dictionary with parameter names and their string values.
-        """
-        if obj is None:
-            return {}
-
         parameters = {}
-        for name in cls._property_names(obj):
+        for name in self._property_names(machine):
             try:
-                value = getattr(obj, name)
-            except Exception:  # pylint: disable=broad-except -- state dependent properties raise
+                value = getattr(machine, name)
+            except self._api.manager().oXcptClass:  # some properties exist only in certain states
                 continue
             if not callable(value):
-                parameters[f'{prefix}{name}'] = str(value)
+                parameters[name] = str(value)
         return parameters
 
     def get_guest_properties(self) -> dict:
@@ -231,43 +213,27 @@ class Info:
         Get all guest properties reported by the Guest Additions, e.g. the IP and the logged-in users.
         :return: Dictionary with guest property names and their values, empty without Guest Additions.
         """
-        if self.machine is None:
+        if self.is_inaccessible():
             return {}
-        names, values, _, _ = self.machine.enumerateGuestProperties('*')
+        with self._errors("read the guest properties"):
+            names, values, _, _ = self.machine.enumerateGuestProperties('*')
         return dict(zip(names, values))
-
-    @staticmethod
-    def _property_names(obj) -> list:
-        """
-        List the property names the bindings expose on an API object.
-        :param obj: API object to inspect.
-        :return: Sorted property names.
-        """
-        # MSCOM keeps the property map on the generated wrapper, XPCOM exposes the members directly.
-        properties = getattr(obj, '_prop_map_get_', None)
-        names = properties.keys() if properties is not None else dir(obj)
-        return sorted(name for name in names if not name.startswith('_') and 'InternalAndReserved' not in name)
 
     def get_guest_property(self, parameter: str) -> str:
         """
         Get a specific guest property of the virtual machine.
-        :param parameter: Parameter to retrieve. for look all parameters use 'VBoxManage guestproperty enumerate {vm_name}' command.
-        :return: Value of the guest property.
+        :param parameter: Parameter to retrieve, get_guest_properties() returns all of them.
+        :return: Value of the guest property, empty if there is no such property.
         """
-        if self.machine is None:
+        if self.is_inaccessible():
             return ''
-        return self.machine.getGuestPropertyValue(parameter) or ''
+        with self._errors(f"read the guest property {parameter}"):
+            return self.machine.getGuestPropertyValue(parameter) or ''
 
     def get_os_type(self) -> str:
         """
-        Retrieve the operating system type of the virtual machine.
-
-        This method attempts to extract the operating system type using
-        the parameter '/VirtualBox/GuestInfo/OS/Product'. If the parameter
-        contains multiple parts separated by '@', it returns the first part
-        after stripping whitespace.
-
-        :return: The operating system type as a string, or None if unavailable.
+        Retrieve the operating system the Guest Additions report, e.g. Linux or Windows 10.
+        :return: The operating system type as a string, empty if unavailable.
         """
         return self.get_guest_property('/VirtualBox/GuestInfo/OS/Product')
 
@@ -276,8 +242,8 @@ class Info:
         Check the power status of the virtual machine.
         :return: True if the virtual machine is running, False otherwise.
         """
-        if self.machine is None:
-            print(f"[red]|INFO|{self.name}| Unable to determine virtual machine status")
+        if self.is_inaccessible():
+            print(f"[red]|INFO|{self.name or self.vm_id}| Unable to determine virtual machine status")
             return False
         return self.machine.state == self._api.constants().MachineState_Running
 
@@ -293,20 +259,16 @@ class Info:
         Get the group name of the virtual machine.
         :return: Group name of the virtual machine.
         """
-        groups = self._api.array(self.machine, 'groups') if self.machine is not None else []
-        group_name = groups[0].strip() if groups else None
-        return group_name.replace('/', '') if group_name else None
+        groups = self._get_groups()
+        return groups[0].replace('/', '') or None if groups else None
 
     def get_group_names(self) -> list[str]:
         """
         Get the names of all groups of the virtual machine, named as Vbox.get_group_list names them:
         the last part of the group path, an empty string for the root group "/".
-        The groups of an inaccessible VM cannot be read, so it has none.
         :return: Group names of the virtual machine.
         """
-        if self.is_inaccessible():
-            return []
-        return [basename(group.strip()) for group in self._api.array(self.machine, 'groups')]
+        return [basename(group) for group in self._get_groups()]
 
     @classmethod
     def get_default_machine_folder(cls) -> Optional[str]:
@@ -317,15 +279,53 @@ class Info:
         """
         return cls._api.vbox().systemProperties.defaultMachineFolder or None
 
-    @classmethod
-    def _state_name(cls, state: int) -> str:
+    def _errors(self, action: str):
         """
-        Get the machine state under the name used by showvminfo.
-        :param state: Value of the MachineState enum.
-        :return: Name of the state, e.g. running.
+        Raise the API errors of a block as exceptions of this package.
+        :param action: What the block does, e.g. 'read the guest properties'.
         """
-        name = cls._api.state_name(state)
-        return cls._STATE_NAMES.get(name, name.lower())
+        return self._api.errors(f"[red]|ERROR|{self.name or self.vm_id}| Unable to {action}")
+
+    def _get_config_path(self) -> str:
+        """
+        Get the path to the .vbox file, which has to exist for the file to be read.
+        :return: Path to the virtual machine configuration file.
+        """
+        config_path = self.config_path
+        if config_path is None:
+            raise ValueError("Config path is not found")
+        return config_path
+
+    def _get_groups(self) -> list[str]:
+        """
+        Get the paths of the groups. The groups of an inaccessible VM cannot be read, so it has none.
+        :return: List of group paths, e.g. ['/DesktopTests'].
+        """
+        if self.is_inaccessible():
+            return []
+        return [group.strip() for group in self._api.array(self.machine, 'groups')]
+
+    def _get_settings(self) -> dict:
+        """
+        Get the main settings of the machine under the names of showvminfo.
+        :return: Dictionary with parameter names and their values, empty if the machine cannot be read.
+        """
+        if self.is_inaccessible():
+            return {}
+        with self._errors("read the settings"):
+            return read_parameters(self.machine)
+
+    @staticmethod
+    def _property_names(obj) -> list:
+        """
+        List the property names the bindings expose on an API object.
+        :param obj: API object to inspect.
+        :return: Sorted property names.
+        """
+        # MSCOM keeps the property map on the generated wrapper, XPCOM exposes the members directly.
+        properties = getattr(obj, '_prop_map_get_', None)
+        names = properties.keys() if properties is not None else dir(obj)
+        return sorted(name for name in names if not name.startswith('_') and 'InternalAndReserved' not in name)
 
     @classmethod
     def _is_uuid(cls, value: str) -> bool:

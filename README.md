@@ -1,6 +1,6 @@
 # VBoxWrapper
 
-[![Python Version](https://img.shields.io/badge/python-3.7%20%7C%203.8%20%7C%203.9%20%7C%203.10%20%7C%203.11-blue)](https://www.python.org/)
+[![Python Version](https://img.shields.io/badge/python-3.12%2B-blue)](https://www.python.org/)
 
 VBoxWrapper is a Python library that provides a high-level,
 object-oriented interface for managing Oracle VirtualBox virtual machines.
@@ -9,18 +9,20 @@ snapshot management, and network configuration through an intuitive Python API.
 
 ## Features
 
-- **VM Management**: Start, stop, pause, and resume virtual machines
+- **VM Management**: Start, stop, configure, register and move virtual machines
 - **Snapshot Management**: Create, restore, and manage VM snapshots
 - **Network Configuration**: Configure VM network settings programmatically
+- **Guest Operations**: Run commands and copy files inside the guest
 - **Group Operations**: Manage VMs in groups for batch operations
 
 ## Installation
 
-VBoxWrapper requires Python 3.7 or higher and VirtualBox to be installed
+VBoxWrapper requires Python 3.12 or higher and VirtualBox to be installed
 on your system.
 
-The library talks to VirtualBox through its Python API, so the `vboxapi`
-bindings have to be available to drive machines. They are not published on
+The library works only through the Python API that comes with VirtualBox, it
+never runs `VBoxManage`, so the `vboxapi` bindings have to be available to
+drive machines. They are not published on
 PyPI and are built from the SDK of the local VirtualBox installation, which is
 why they live in the optional `api` extra: the package itself can be imported
 without VirtualBox, and every call reaching the API fails with a readable error
@@ -51,7 +53,13 @@ The `api` extra builds and installs `vboxapi`, the VirtualBox Python bindings.
 `vendor/vboxapi` builds them from the SDK of the VirtualBox installation
 found on the machine (or the one pointed to by `VBOX_MSI_INSTALL_PATH`
 or `VBOX_INSTALL_PATH`), so a plain `uv sync` is enough on a machine without
-VirtualBox. After upgrading VirtualBox refresh the bindings:
+VirtualBox.
+
+The bindings are a copy of the SDK, so they have to be rebuilt after every
+upgrade of VirtualBox. `uv sync --extra api` does it on its own when VirtualBox
+is in its default directory. In a project that installs this package from git,
+or with VirtualBox in another directory, ask for it (a `RuntimeWarning` at
+the first call tells that the bindings are outdated):
 
 ```bash
 uv sync --extra api --reinstall-package vboxapi
@@ -92,6 +100,25 @@ vm.network.set_adapter(
 # Shutdown the VM
 vm.shutdown()
 ```
+
+## Architecture
+
+- `api.VboxApi`: the only module that uses the bindings. It owns the
+  connection, the threads, the machine locks, the waiting for operations and
+  the translation of the errors.
+- `Vbox`: the list of machines and groups.
+- `VirtualMachine`: power, settings, registration and location of one machine.
+- `VirtualMachine.snapshot`, `.network`, `.usb` and `.storage`: parts of
+  a machine. They and `VirtualMachine` share the base class `MachinePart`.
+- `VirtualMachine.info`: reads the state and the settings of a machine.
+- `info.vm_config`: reads and edits the `.vbox` file of a machine VirtualBox
+  does not have loaded.
+- `FileUtils`: commands and files inside the guest.
+
+An operation refused by VirtualBox raises `VboxException`, and
+`VirtualMachinException`, which is a kind of it, when it is about one machine.
+The message holds the text VirtualBox gives. `FileUtils` does not raise: it
+returns a `CompletedProcess` with the return code and the text in `stderr`.
 
 ## Running machines in parallel
 
@@ -138,6 +165,8 @@ The `Vbox` class provides methods to interact with the VirtualBox environment:
 - `check_vm_names(vm_names)`: Verify if VMs exist
 - `get_vm_names(group_name=None)`: Get names of all VMs
 - `get_vm_uuids(group_name=None)`: Get UUIDs of all VMs
+- `get_group_list()`: Get names of all groups
+- `is_vm_registered(vm_name_or_uuid)`: Check if a VM is registered
 
 ### VirtualMachine Class
 
@@ -149,10 +178,14 @@ to control it:
 - `run()`: Start the VM
 - `shutdown()`: Send ACPI power button event to shutdown the VM
 - `stop()`: Force power off the VM
-- `speculative_execution_control(turn_on: bool = True)`:
-Speculative Execution Control is a mechanism
-- `audio(turn_on: bool = True)`: Enable or disable audio interface.
-- `nested_virtualization(turn_on: bool)`: Enable or disable nested virtualization.
+- `wait_until_shutdown(timeout=120)`: Wait until the VM is off and unlocked.
+- `wait_logged_user(timeout=300)`: Wait until a user is logged in.
+- `register(vbox_file_path)`: Register the VM from its `.vbox` file.
+- `move_to(dir)`: Move the powered off VM to another existing directory.
+- `speculative_execution_control(turn_on: bool = True)`: Enable or disable
+  the protection of the guest against Spectre and Meltdown.
+- `audio(turn: bool)`: Enable or disable audio interface.
+- `nested_virtualization(turn: bool)`: Enable or disable nested virtualization.
 - `set_cpus(num: int)`: Set the number of CPU cores.
 - `set_memory(num: int)`: Set the amount of memory.
 - `get_logged_user()`: Get the logged-in user.
@@ -160,15 +193,21 @@ Speculative Execution Control is a mechanism
   password of a guest user.
 - `power_status()`: Check the power status of the virtual machine.
 - `get_os_type()`: Retrieve the operating system type of the virtual machine.
-- `get_info()`: Get information about the virtual machine.
+- `get_info(machine_readable=False)`: Get the guest properties as text, or the
+  main settings under the names of `VBoxManage showvminfo --machinereadable`.
+- `get_parameter(name)`: Get one property or setting, e.g. `VMState`,
+  `CfgFile` or `bridgeadapter1`.
 
 #### Snapshot Management
 
 - `snapshot.take(name)`: Create a new snapshot
-- `snapshot.restore(name)`: Restore to a specific snapshot
+- `snapshot.restore(name=None)`: Restore a snapshot, the current one without
+  a name
 - `snapshot.delete(name)`: Delete a snapshot
 - `snapshot.list()`: List all snapshots
 - `snapshot.rename(old_name: str, new_name: str)`: Rename a snapshot.
+- `snapshot.get_current_snapshot_info()`, `snapshot.get_snapshots_info()`: Get
+  the UUID, the name, the time and the description.
 
 #### Network Configuration
 
@@ -179,6 +218,26 @@ Speculative Execution Control is a mechanism
   bridged network interfaces from VirtualBox.
 - `network.adapter_list()`: List bridged network interfaces.
 - `network.get_ip()`: Get the IP address of the network adapter.
+- `network.wait_up(timeout=300)`: Wait until the guest has an IP address.
+
+### FileUtils Class
+
+Works inside a running guest with the Guest Additions installed:
+
+```python
+from vboxwrapper import FileUtils
+
+files = FileUtils("my-vm", username="user", password="password")
+files.create_dir("/home/user/data")
+files.copy_to("C:/data", "/home/user/data")
+files.copy_from("/home/user/data/report.txt", "C:/reports/report.txt")
+
+result = files.run_cmd("ls -la /home/user/data")
+print(result.returncode, result.stdout, result.stderr)
+```
+
+A directory is copied with its contents into the given one, which is created
+when it is missing. Symbolic links inside a guest directory are skipped.
 
 ## Examples
 
@@ -207,7 +266,7 @@ snapshots = vm.snapshot.list()
 print(f"Available snapshots: {snapshots}")
 
 # Restore snapshot
-vm.snapshot.restore("clean-install")
+vm.snapshot.restore("Fresh OS installation")
 ```
 
 ### Configure network settings
@@ -217,11 +276,19 @@ from vboxwrapper import VirtualMachine
 
 vm = VirtualMachine("my-vm")
 
-# Configure NAT network
+# Connect the first adapter to an interface of the host
 vm.network.set_adapter(
     turn=True,
     adapter_number=1,
     connect_type='bridged',
     adapter_name="MyNetwork"
 )
+```
+
+## Tests
+
+The tests replace the bindings with a fake, so VirtualBox is not needed:
+
+```bash
+uv run pytest
 ```

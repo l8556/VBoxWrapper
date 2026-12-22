@@ -1,21 +1,24 @@
 # -*- coding: utf-8 -*-
 import ntpath
-import posixpath
+import shlex
+import time
 from collections import deque
-from contextlib import contextmanager, nullcontext
-from os import makedirs, sep, walk
-from os.path import abspath, basename, dirname, isdir, isfile, join, relpath
+from contextlib import contextmanager, nullcontext, suppress
+from os import makedirs
+from os.path import abspath, dirname, exists, isdir
 from subprocess import CompletedProcess
-from time import sleep
+from typing import Callable
 from uuid import uuid4
 
-from rich import print
 from rich.console import Console
 from rich.text import Text
 
-from ..api import VboxApi
 from ..VMExceptions import VboxException
-from ..VirtualMachine import VirtualMachine
+from ..api import VboxApi
+from ..console import console
+from .virtualmachine import VirtualMachine
+
+print = console.print
 
 
 class FileUtils:
@@ -23,14 +26,19 @@ class FileUtils:
     Class to perform file-related operations on a virtual machine.
 
     The operations run through the guest sessions of the VirtualBox API, so the credentials are
-    passed directly to VirtualBox instead of the command line of VBoxManage.
+    passed directly to VirtualBox instead of the command line of a program.
     """
 
     _api = VboxApi
-    # Prefix for guestcontrol session names; each session gets a unique suffix to avoid
+    # Prefix for guest session names; each session gets a unique suffix to avoid
     # VERR_DUPLICATE when sessions are opened in quick succession on the same VM.
     _SESSION_NAME_PREFIX = 'vboxwrapper'
     _SESSION_TIMEOUT = 30 * 1000
+    # A user is logged in a while before the guest control service of VBoxService accepts sessions,
+    # so for so many seconds the answer that the service is not ready is waited out.
+    _READY_TIMEOUT = 30
+    # Refusals the Guest Additions also give for no lasting reason, mostly soon after the boot.
+    _TRANSIENT_ERRORS = ('verr_duplicate', 'verr_timeout', 'access_denied', 'not able to logon', 'unable to log in')
     _READ_TIMEOUT = 500
     _READ_SIZE = 64 * 1024
     _STDIN_HANDLE = 0
@@ -41,7 +49,7 @@ class FileUtils:
     _OUTPUT_CONSOLE = Console(soft_wrap=True, markup=False, highlight=False)
     # Executable and arguments of the shells the commands can be executed with.
     # Linux uses a login shell (-l) so PATH and other profile settings of the user are loaded;
-    # guestcontrol alone does not apply the Linux user profile the way it does on Windows.
+    # the guest control alone does not apply the Linux user profile the way it does on Windows.
     _SHELLS = {
         'powershell': ('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', ['-Command']),
         'cmd': ('C:\\Windows\\System32\\cmd.exe', ['/q', '/c']),
@@ -64,21 +72,57 @@ class FileUtils:
 
     def copy_to(self, local_path: str, remote_path: str) -> CompletedProcess:
         """
-        Copy files from source to destination on the virtual machine.
+        Copy a file or the contents of a directory from the host to the virtual machine.
         :param local_path: Source path.
         :param remote_path: Destination path.
         :return: CompletedProcess with the return code of the operation.
         """
-        return self._copy(local_path, remote_path, to_guest=True)
+        # A relative host path is not resolved by VirtualBox and the copy fails without a reason.
+        source = abspath(local_path)
+        command = f"copy {source} to the guest: {remote_path}"
+        if not exists(source):
+            return self._failed(command, f"|ERROR|{self.name}| Path not found: {source}")
+
+        def copy(guest_session, error_message: str) -> None:
+            constants = self._api.constants()
+            if isdir(source):
+                self._create_dir(guest_session, remote_path)
+                progress = guest_session.directoryCopyToGuest(source, remote_path, [
+                    constants.DirectoryCopyFlag_CopyIntoExisting,
+                    constants.DirectoryCopyFlag_Recursive,
+                    # without the flag the files behind the links are left out silently
+                    constants.DirectoryCopyFlag_FollowLinks,
+                ])
+            else:
+                progress = guest_session.fileCopyToGuest(source, remote_path, [constants.FileCopyFlag_None])
+            self._api.wait_progress(progress, error_message)
+
+        return self._perform(command, f"copy {source}", copy)
 
     def copy_from(self, remote_path: str, local_path: str) -> CompletedProcess:
         """
-        Copy files from source to destination on the virtual machine.
-        :param local_path: Source path.
-        :param remote_path: Destination path.
+        Copy a file or the contents of a directory from the virtual machine to the host.
+        Symbolic links inside a directory are skipped.
+        :param remote_path: Source path.
+        :param local_path: Destination path.
         :return: CompletedProcess with the return code of the operation.
         """
-        return self._copy(remote_path, local_path, to_guest=False)
+        destination = abspath(local_path)
+
+        def copy(guest_session, error_message: str) -> None:
+            constants = self._api.constants()
+            if self._is_guest_directory(guest_session, remote_path):
+                makedirs(destination, exist_ok=True)
+                progress = guest_session.directoryCopyFromGuest(remote_path, destination, [
+                    constants.DirectoryCopyFlag_CopyIntoExisting,
+                    constants.DirectoryCopyFlag_Recursive,
+                ])
+            else:
+                makedirs(dirname(destination), exist_ok=True)
+                progress = guest_session.fileCopyFromGuest(remote_path, destination, [constants.FileCopyFlag_None])
+            self._api.wait_progress(progress, error_message)
+
+        return self._perform(f"copy {remote_path} from the guest: {destination}", f"copy {remote_path}", copy)
 
     def create_dir(self, remote_path: str) -> CompletedProcess:
         """
@@ -86,39 +130,10 @@ class FileUtils:
         :param remote_path: Path of the directory in the guest.
         :return: CompletedProcess with the return code of the operation.
         """
-        constants = self._api.constants()
-        command = f'create directory {remote_path}'
-        last_error = None
-
-        for attempt in range(1, 6):
-            try:
-                with self._guest_session() as guest_session:
-                    guest_session.directoryCreate(
-                        remote_path, 0o755, [constants.DirectoryCreateFlag_Parents]
-                    )
-                return CompletedProcess(command, returncode=0, stdout='', stderr='')
-            except VboxException as error:
-                last_error = error
-            except Exception as error:  # pylint: disable=broad-except -- COM and XPCOM raise their own types
-                last_error = error
-            if attempt >= 5 or not self._is_guest_session_retryable(last_error):
-                break
-            sleep(min(attempt, 3.0))
-
-        # API directoryCreate races on some Linux GA builds; shell mkdir is enough for tests.
-        if not self._is_windows_guest():
-            fallback = self.run_cmd(
-                f'mkdir -p -- {self._shell_quote(remote_path)}',
-                stdout=False,
-                stderr=False,
-                status_bar=False,
-            )
-            if fallback.returncode == 0:
-                return CompletedProcess(command, returncode=0, stdout='', stderr='')
-
-        return self._failed(
-            command,
-            f"|ERROR|{self.name}| Unable to create {remote_path}: {last_error}",
+        return self._perform(
+            f'create directory {remote_path}',
+            f"create {remote_path}",
+            lambda guest_session, _: self._create_dir(guest_session, remote_path)
         )
 
     def run_cmd(
@@ -154,382 +169,173 @@ class FileUtils:
         Keeps secrets out of the command line of the guest, where any user could read them.
         :return: A `CompletedProcess` object containing the command, return code, stdout, and stderr.
         """
+        return self._perform(command, "run the command", lambda guest_session, _: self._execute(
+            guest_session, command, shell, stdout, stderr, wait_stdout, status_bar, max_stdout_lines, env, stdin
+        ))
+
+    def _perform(self, command: str, action: str, operation: Callable) -> CompletedProcess:
+        """
+        Run an operation in a guest session of its own and report its result as a finished process.
+        :param command: Command or description of the operation, kept in the result.
+        :param action: What the operation does, used in the message of an error.
+        :param operation: Function called with the guest session and the message of an error. It returns
+        the result of the process it has run, or nothing when it only had to succeed.
+        :return: CompletedProcess of the operation, with a non zero return code when it has failed.
+        """
+        error_message = f"|ERROR|{self.name}| Unable to {action}"
+        try:
+            with self._api.errors(error_message), self._guest_session() as guest_session:
+                result = operation(guest_session, error_message)
+            return result or CompletedProcess(command, returncode=0, stdout='', stderr='')
+        except (VboxException, OSError) as error:
+            return self._failed(command, str(error))
+
+    @contextmanager
+    def _guest_session(self):
+        """
+        Open a guest session on the running machine and close it when the block ends.
+        :return: IGuestSession logged in as the configured user.
+        """
+        if not self.vm.power_status():
+            raise VboxException(f"|ERROR|{self.name}| VirtualMachine is not running.")
+
+        with self._api.shared_session(self.vm.machine) as session:
+            guest_session = self._create_guest_session(session, self._api.constants())
+            try:
+                yield guest_session
+            finally:
+                self._close_guest_session(guest_session)
+
+    def _create_guest_session(self, session, constants, max_attempts: int = 5):
+        """
+        Log in to the guest.
+        This is the only place where a login is repeated: every refused one counts against the lockout
+        policy of the guest account, so the operations above must not multiply the attempts.
+        :param session: Open VirtualBox machine session with a console.
+        :param constants: VirtualBox COM constants.
+        :param max_attempts: How many times the guest may refuse the login.
+        :return: Started IGuestSession.
+        """
+        ready_deadline = time.monotonic() + self._READY_TIMEOUT
+        attempt = 1
+
+        while True:
+            guest_session = None
+            try:
+                with self._api.errors(f"|ERROR|{self.name}| Unable to open a guest session"):
+                    if session.console is None:
+                        raise VboxException(f"|ERROR|{self.name}| VirtualMachine is not running.")
+                    guest_session = session.console.guest.createSession(
+                        self._username, self._password, '', f'{self._SESSION_NAME_PREFIX}-{uuid4().hex}'
+                    )
+                    result = guest_session.waitFor(constants.GuestSessionWaitForFlag_Start, self._SESSION_TIMEOUT)
+                    if result == constants.GuestSessionWaitResult_Start:
+                        return guest_session
+                    raise VboxException(
+                        f"|ERROR|{self.name}| Unable to log in to the guest as {self._username}. "
+                        f"Check the credentials and that the Guest Additions are running."
+                    )
+            except VboxException as error:
+                self._close_guest_session(guest_session)
+                text = str(error).lower()
+                if 'not ready' in text or 'not_ready' in text:
+                    if time.monotonic() >= ready_deadline:
+                        raise
+                elif attempt >= max_attempts or not any(token in text for token in self._TRANSIENT_ERRORS):
+                    raise
+                else:
+                    attempt += 1
+                time.sleep(min(attempt * 0.5, 3.0))
+
+    def _close_guest_session(self, guest_session) -> None:
+        """
+        Close a guest session and give Guest Additions time to release it.
+        :param guest_session: Session to close, or None.
+        """
+        if guest_session is None:
+            return
+        with suppress(self._api.manager().oXcptClass):  # the session may already be gone
+            guest_session.close()
+        # Rapid reopen on Linux GA frequently yields VERR_DUPLICATE without this pause.
+        time.sleep(1.0)
+
+    def _create_dir(self, guest_session, path: str) -> None:
+        """
+        Create a directory and its missing parents in the guest.
+        :param guest_session: Started IGuestSession.
+        :param path: Path of the directory.
+        """
+        parents = self._api.constants().DirectoryCreateFlag_Parents
+        try:
+            guest_session.directoryCreate(path, 0o755, [parents])
+        except self._api.manager().oXcptClass:
+            # directoryCreate fails at random on some builds of the Linux Guest Additions
+            command = f'mkdir -p -- {shlex.quote(path)}'
+            if self._is_windows_guest() or self._execute(
+                    guest_session, command, stdout=False, stderr=False
+            ).returncode != 0:
+                raise
+
+    def _is_guest_directory(self, guest_session, path: str) -> bool:
+        """
+        Check whether a path on the guest is a directory.
+        :param guest_session: Started IGuestSession.
+        :param path: Path inside the guest.
+        :return: True if the path exists and is a directory.
+        """
+        with suppress(self._api.manager().oXcptClass):  # raised for a missing path
+            return bool(guest_session.directoryExists(path, True))
+        return False
+
+    def _execute(
+            self,
+            guest_session,
+            command: str,
+            shell: str = None,
+            stdout: bool = True,
+            stderr: bool = True,
+            wait_stdout: bool = True,
+            status_bar: bool = False,
+            max_stdout_lines: int = 20,
+            env: dict = None,
+            stdin: str = None
+    ) -> CompletedProcess:
+        """
+        Run a command in an open guest session, the parameters are those of run_cmd.
+        :param guest_session: Started IGuestSession.
+        :return: CompletedProcess of the command.
+        """
         constants = self._api.constants()
         executable, arguments = self._get_run_cmd(shell, command)
-        merged_env = {**self._default_env(), **(env or {})}
-        environment = [f'{name}={value}' for name, value in merged_env.items()]
+        environment = [f'{name}={value}' for name, value in {**self._default_env(), **(env or {})}.items()]
         # Profile is honoured on Windows guests. Linux guests still get a minimal environment from
         # Guest Additions, so bash is started as a login shell (-l) and HOME/PATH are set explicitly.
         flags = [constants.ProcessCreateFlag_Profile]
         if wait_stdout:
             flags += [constants.ProcessCreateFlag_WaitForStdOut, constants.ProcessCreateFlag_WaitForStdErr]
 
-        try:
-            with self._guest_session() as guest_session:
-                # An empty working directory keeps the default of the guest, a zero timeout lets
-                # the command run for as long as it needs.
-                process = guest_session.processCreate(executable, arguments, '', environment, flags, 0)
-                process.waitFor(constants.ProcessWaitForFlag_Start, self._SESSION_TIMEOUT)
-                if stdin is not None:
-                    self._write_stdin(process, stdin)
-                _stdout, _stderr = self._read_output(
-                    process, command, wait_stdout, stdout, stderr, status_bar, max_stdout_lines
-                )
-                return CompletedProcess(
-                    command,
-                    returncode=self._get_exit_code(process),
-                    stdout=_stdout.strip(),
-                    stderr=_stderr.strip()
-                )
-        except VboxException as error:
-            return self._failed(command, str(error))
-        except Exception as error:  # pylint: disable=broad-except -- COM and XPCOM raise their own types
-            return self._failed(command, f"|ERROR|{self.name}| Unable to run the command: {error}")
-
-    @contextmanager
-    def _guest_session(self):
-        """
-        Open a guest session on the running machine and close it when the block ends.
-
-        Linux Guest Additions often return VERR_DUPLICATE when sessions are opened
-        immediately after the previous one is closed; retries with backoff handle that.
-        :return: IGuestSession logged in as the configured user.
-        """
-        if not self.vm.power_status():
-            raise VboxException(f"|ERROR|{self.name}| VirtualMachine is not running.")
-
-        constants = self._api.constants()
-        with self._api.shared_session(self.vm.machine) as session:
-            guest_session = self._create_guest_session(session, constants)
-            try:
-                yield guest_session
-            finally:
-                self._close_guest_session(guest_session, constants)
-
-    def _create_guest_session(self, session, constants, max_attempts: int = 5):
-        """
-        Create and wait for a guest session, retrying transient GA races.
-        :param session: Open VirtualBox machine session with a console.
-        :param constants: VirtualBox COM constants.
-        :param max_attempts: How many times to retry on VERR_DUPLICATE / start failures.
-        :return: Started IGuestSession.
-        """
-        last_error = None
-        for attempt in range(1, max_attempts + 1):
-            session_name = f'{self._SESSION_NAME_PREFIX}-{uuid4().hex}'
-            guest_session = None
-            try:
-                guest_session = session.console.guest.createSession(
-                    self._username, self._password, '', session_name
-                )
-                if guest_session.waitFor(
-                        constants.GuestSessionWaitForFlag_Start, self._SESSION_TIMEOUT
-                ) != constants.GuestSessionWaitResult_Start:
-                    raise VboxException(
-                        f"|ERROR|{self.name}| Unable to log in to the guest as {self._username}. "
-                        f"Check the credentials and that the Guest Additions are running."
-                    )
-                return guest_session
-            except Exception as error:  # pylint: disable=broad-except -- COM and XPCOM raise their own types
-                last_error = error
-                self._close_guest_session(guest_session, constants)
-                if attempt >= max_attempts or not self._is_guest_session_retryable(error):
-                    raise
-                sleep(min(attempt * 0.5, 3.0))
-        raise last_error or VboxException(f"|ERROR|{self.name}| Unable to open a guest session.")
-
-    def _close_guest_session(self, guest_session, constants=None) -> None:
-        """
-        Close a guest session and give Guest Additions time to release it.
-        :param guest_session: Session to close, or None.
-        :param constants: Unused, kept for call-site compatibility.
-        :return: None
-        """
-        if guest_session is None:
-            return
-        try:
-            guest_session.close()
-        except Exception:  # pylint: disable=broad-except -- session may already be gone
-            pass
-        # Rapid reopen on Linux GA frequently yields VERR_DUPLICATE without this pause.
-        sleep(1.0)
-
-    @staticmethod
-    def _is_guest_session_retryable(error) -> bool:
-        """
-        Whether a guest session error is worth retrying.
-        :param error: Exception or message raised while talking to Guest Additions.
-        :return: True when the failure looks transient.
-        """
-        if error is None:
-            return False
-        text = str(error).lower()
-        return any(
-            token in text
-            for token in (
-                'verr_duplicate',
-                'verr_timeout',
-                'access_denied',
-                'not able to logon',
-                'unable to log in',
-                'guest additions',
-                # A user is logged in a while before the guest control service of VBoxService
-                # accepts processes, so the first operations after a boot report it is not ready.
-                'not ready',
-                'verr_not_ready',
-            )
+        # An empty working directory keeps the default of the guest, a zero timeout lets
+        # the command run for as long as it needs.
+        process = guest_session.processCreate(executable, arguments, '', environment, flags, 0)
+        process.waitFor(constants.ProcessWaitForFlag_Start, self._SESSION_TIMEOUT)
+        if stdin is not None:
+            self._write_stdin(process, stdin)
+        _stdout, _stderr = self._read_output(
+            process, command, wait_stdout, stdout, stderr, status_bar, max_stdout_lines
         )
-
-    @staticmethod
-    def _shell_quote(value: str) -> str:
-        """
-        Quote a path for a POSIX shell.
-        :param value: Raw path or argument.
-        :return: Single-quoted shell-safe string.
-        """
-        return "'" + value.replace("'", "'\"'\"'") + "'"
-
-    def _copy(self, source: str, destination: str, to_guest: bool) -> CompletedProcess:
-        """
-        Copy a file or directory between the host and the guest.
-
-        Directory copies are done file-by-file: Guest Additions directoryCopy* is unreliable
-        across platforms and often returns VBOX_E_IPRT_ERROR (0x80bb0005) for report trees.
-        :param source: Path the file is read from.
-        :param destination: Path the file is written to.
-        :param to_guest: True to copy to the guest, False to copy from the guest.
-        :return: CompletedProcess with the return code of the operation.
-        """
-        constants = self._api.constants()
-        # A relative host path is not resolved by VirtualBox and the copy fails without a reason.
-        source, destination = (abspath(source), destination) if to_guest else (source, abspath(destination))
-        command = f"copy {source} {'to' if to_guest else 'from'} the guest: {destination}"
-
-        if to_guest and not (isfile(source) or isdir(source)):
-            return self._failed(command, f"|ERROR|{self.name}| Path not found: {source}")
-
-        try:
-            if to_guest:
-                is_directory = isdir(source)
-            else:
-                is_directory = self._guest_path_is_directory(source)
-
-            if is_directory:
-                return self._copy_directory(source, destination, to_guest=to_guest)
-
-            if not to_guest:
-                makedirs(dirname(destination) or '.', exist_ok=True)
-
-            last_error = None
-            for attempt in range(1, 6):
-                try:
-                    with self._guest_session() as guest_session:
-                        copy = guest_session.fileCopyToGuest if to_guest else guest_session.fileCopyFromGuest
-                        progress = copy(source, destination, [constants.FileCopyFlag_None])
-                        self._api.wait_progress(progress, f"|ERROR|{self.name}| Unable to copy {source}")
-                    return CompletedProcess(command, returncode=0, stdout='', stderr='')
-                except VboxException as error:
-                    last_error = error
-                except Exception as error:  # pylint: disable=broad-except -- COM and XPCOM raise their own types
-                    last_error = error
-                if attempt >= 5 or not self._is_guest_session_retryable(last_error):
-                    break
-                sleep(min(attempt, 3.0))
-
-            return self._failed(command, f"|ERROR|{self.name}| Unable to copy {source}: {last_error}")
-        except VboxException as error:
-            return self._failed(command, str(error))
-        except Exception as error:  # pylint: disable=broad-except -- COM and XPCOM raise their own types
-            return self._failed(command, f"|ERROR|{self.name}| Unable to copy {source}: {error}")
-
-    def _copy_directory(self, source: str, destination: str, to_guest: bool) -> CompletedProcess:
-        """
-        Recursively copy directory contents between the host and the guest.
-        :param source: Source directory.
-        :param destination: Destination directory that receives the contents of source.
-        :param to_guest: True to copy to the guest, False to copy from the guest.
-        :return: CompletedProcess with the return code of the operation.
-        """
-        command = f"copy directory {source} {'to' if to_guest else 'from'} the guest: {destination}"
-        try:
-            entries = (
-                self._iter_host_files(source)
-                if to_guest
-                else self._iter_guest_files(source)
-            )
-            if not entries and not to_guest and not self._guest_path_is_directory(source):
-                return self._failed(command, f"|ERROR|{self.name}| Path not found: {source}")
-
-            if to_guest:
-                self.create_dir(destination)
-                guest_path = self._guest_path_module()
-                for _, relative_path in entries:
-                    remote_parent = guest_path.dirname(self._join_guest_path(destination, relative_path))
-                    if remote_parent and remote_parent.rstrip('/\\') != destination.rstrip('/\\'):
-                        self.create_dir(remote_parent)
-            else:
-                makedirs(destination, exist_ok=True)
-
-            constants = self._api.constants()
-            with self._guest_session() as guest_session:
-                for absolute_path, relative_path in entries:
-                    if to_guest:
-                        remote_path = self._join_guest_path(destination, relative_path)
-                        progress = guest_session.fileCopyToGuest(
-                            absolute_path, remote_path, [constants.FileCopyFlag_None]
-                        )
-                    else:
-                        # relative_path always uses '/', whatever the guest and the host are
-                        local_path = join(destination, relative_path.replace('/', sep))
-                        makedirs(dirname(local_path) or destination, exist_ok=True)
-                        progress = guest_session.fileCopyFromGuest(
-                            absolute_path, local_path, [constants.FileCopyFlag_None]
-                        )
-                    self._api.wait_progress(
-                        progress, f"|ERROR|{self.name}| Unable to copy {absolute_path}"
-                    )
-        except VboxException as error:
-            return self._failed(command, str(error))
-        except Exception as error:  # pylint: disable=broad-except -- COM and XPCOM raise their own types
-            return self._failed(command, f"|ERROR|{self.name}| Unable to copy {source}: {error}")
-        return CompletedProcess(command, returncode=0, stdout='', stderr='')
-
-    def _guest_path_is_directory(self, path: str) -> bool:
-        """
-        Check whether a path on the guest is a directory.
-        :param path: Path inside the guest.
-        :return: True if the path exists and is a directory.
-        """
-        if self._is_windows_guest():
-            result = self.run_cmd(
-                f"Test-Path -LiteralPath '{path}' -PathType Container",
-                shell='powershell',
-                stdout=False,
-                stderr=False,
-                status_bar=False,
-            )
-            return result.returncode == 0 and result.stdout.strip().lower() in {'true', '1'}
-
-        result = self.run_cmd(
-            f'test -d "{path}"',
-            stdout=False,
-            stderr=False,
-            status_bar=False,
+        return CompletedProcess(
+            command,
+            returncode=self._get_exit_code(process),
+            stdout=_stdout.strip(),
+            stderr=_stderr.strip()
         )
-        return result.returncode == 0
-
-    def _iter_guest_files(self, root: str) -> list:
-        """
-        List files under a guest directory.
-        :param root: Guest directory to walk.
-        :return: List of (absolute_path, path_relative_to_root) tuples, the relative path with '/' separators.
-        """
-        if self._is_windows_guest():
-            command = (
-                f"Get-ChildItem -LiteralPath '{root}' -Recurse -File | "
-                f"ForEach-Object {{ $_.FullName }}"
-            )
-            result = self.run_cmd(
-                command, shell='powershell', stdout=False, stderr=False, status_bar=False
-            )
-            guest_path = ntpath
-        else:
-            result = self.run_cmd(
-                f'find "{root}" -type f -print',
-                stdout=False,
-                stderr=False,
-                status_bar=False,
-            )
-            guest_path = posixpath
-
-        if result.returncode != 0:
-            raise VboxException(f"|ERROR|{self.name}| Unable to list files in {root}: {result.stderr}")
-
-        entries = []
-        for line in result.stdout.splitlines():
-            absolute_path = line.strip()
-            if not absolute_path:
-                continue
-            relative_path = self._guest_relative_path(guest_path, absolute_path, root)
-            if relative_path:
-                entries.append((absolute_path, relative_path))
-        return entries
-
-    @staticmethod
-    def _guest_relative_path(guest_path, absolute_path: str, root: str) -> str | None:
-        """
-        Get the path of a listed guest file relative to the guest directory it was listed from.
-
-        The path rules are those of the guest, never of the host: Windows lists 'C:\\Users\\U\\out\\a.zip'
-        for the root 'C:/Users/u/out', with backslashes and the real case of the names. Taken with the
-        rules of a macOS or Linux host, such a line matched no root and the whole of it became the name
-        of the file on the host; on a Windows host the subdirectories were dropped.
-        :param guest_path: ntpath for a Windows guest, posixpath for the other guests.
-        :param absolute_path: Path of the file as the guest listed it.
-        :param root: Guest directory the file was listed from.
-        :return: Relative path with '/' separators, None for the root itself.
-        """
-        root_key = guest_path.normcase(guest_path.normpath(root)).rstrip(guest_path.sep)
-        path = guest_path.normpath(absolute_path)
-        path_key = guest_path.normcase(path)
-
-        if path_key == root_key:
-            return None
-
-        if root_key == '.':
-            # the root '.' is listed as './sub/a.txt', which normpath turns into 'sub/a.txt'
-            inside = not guest_path.isabs(path)
-        else:
-            inside = path_key.startswith(root_key + guest_path.sep)
-
-        if inside:
-            relative_path = guest_path.relpath(path, root)
-        else:
-            relative_path = guest_path.basename(path)
-        return relative_path.replace(guest_path.sep, '/')
-
-    @staticmethod
-    def _iter_host_files(root: str) -> list:
-        """
-        List files under a host directory.
-        :param root: Host directory to walk.
-        :return: List of (absolute_path, path_relative_to_root) tuples.
-        """
-        entries = []
-        for dirpath, _, filenames in walk(root):
-            for filename in filenames:
-                absolute_path = join(dirpath, filename)
-                relative_path = relpath(absolute_path, root)
-                entries.append((absolute_path, relative_path))
-        return entries
 
     def _is_windows_guest(self) -> bool:
         """
         Check whether the guest OS is Windows.
         :return: True if the guest is Windows.
         """
-        os_type = (self.os_type or self.vm.get_os_type() or '').lower()
-        return 'windows' in os_type
-
-    def _guest_path_module(self):
-        """
-        Get the path module with the path rules of the guest, which differ from those of the host
-        when a Windows guest runs on a macOS or Linux host and the other way round.
-        :return: ntpath for a Windows guest, posixpath for the other guests.
-        """
-        return ntpath if self._is_windows_guest() else posixpath
-
-    @staticmethod
-    def _join_guest_path(root: str, relative_path: str) -> str:
-        """
-        Join a guest directory with a relative path using the guest separator.
-        :param root: Guest directory.
-        :param relative_path: Relative path using host separators.
-        :return: Absolute guest path.
-        """
-        separator = '\\' if '\\' in root else '/'
-        normalized = relative_path.replace('\\', '/').replace('/', separator)
-        return root.rstrip('/\\') + separator + normalized
+        return 'windows' in (self.os_type or self.vm.get_os_type() or '').lower()
 
     def _write_stdin(self, process, data: str) -> None:
         """
@@ -645,21 +451,20 @@ class FileUtils:
         """
         try:
             data = process.read(handle, self._READ_SIZE, self._READ_TIMEOUT)
-        except Exception:  # pylint: disable=broad-except -- reading a closed stream raises
+        except self._api.manager().oXcptClass:  # reading a closed stream raises
             return ''
         return bytes(data).decode('utf-8', errors='replace') if data else ''
 
     def _default_env(self) -> dict:
         """
-        Build the environment guestcontrol should start with.
+        Build the environment a guest process should start with.
 
         Linux Guest Additions start processes with a minimal environment (often without HOME),
         so login shells cannot load ~/.profile and miss /usr/local/bin and ~/.local/bin where
         newer Python and user tools usually live. Mirror the PATH used by the systemd runner.
         :return: Default environment variables, empty for Windows guests.
         """
-        os_type = (self.os_type or self.vm.get_os_type() or '').lower()
-        if 'windows' in os_type:
+        if self._is_windows_guest():
             return {}
 
         home = f'/home/{self._username}'
@@ -686,22 +491,14 @@ class FileUtils:
         :param command: The command to run on the virtual machine.
         :return: Tuple with the path of the shell and its arguments, argument 0 included.
         """
-        requested = (shell or self._get_default_shell()).lower()
+        requested = (shell or ('powershell' if self._is_windows_guest() else 'bash')).lower()
         for name, (executable, arguments) in self._SHELLS.items():
             if name in requested:
-                return executable, [basename(executable), *arguments, command]
+                return executable, [ntpath.basename(executable), *arguments, command]
 
         # An unknown shell is used as it is written, e.g. '/bin/sh -c'.
         executable, *arguments = shell.split()
-        return executable, [basename(executable), *arguments, command]
-
-    def _get_default_shell(self) -> str:
-        """
-        Retrieve the default shell for the virtual machine's operating system.
-        :return: Name of the shell.
-        """
-        os_type = self.os_type or self.vm.get_os_type()
-        return 'powershell' if os_type and 'windows' in os_type.lower() else 'bash'
+        return executable, [ntpath.basename(executable), *arguments, command]
 
     @classmethod
     def _running_statuses(cls) -> tuple:
@@ -736,5 +533,5 @@ class FileUtils:
         :param message: Message describing the failure.
         :return: CompletedProcess with a non zero return code.
         """
-        print(f"[red]{message}")
+        print(message, style='red', markup=False)
         return CompletedProcess(command, returncode=1, stdout='', stderr=message)

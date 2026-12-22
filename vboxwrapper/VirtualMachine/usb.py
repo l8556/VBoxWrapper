@@ -1,71 +1,54 @@
 # -*- coding: utf-8 -*-
-from rich.console import Console
+from ..console import console
+from .machine_part import MachinePart
 
-from ..api import VboxApi
-from .info import Info
-console = Console()
 print = console.print
 
 
-class USB:
+class USB(MachinePart):
     """
     Class for managing USB controllers of a virtual machine.
     """
-
-    _api = VboxApi
-
-    def __init__(self, info: Info):
-        """
-        Initialize USB controller manager.
-        :param info: Information about the virtual machine.
-        """
-        self.info = info
-
-    @property
-    def name(self) -> str:
-        return self.info.name
 
     def controller(self, turn: bool) -> None:
         """
         Enable or disable USB controller (USB 1.1).
         :param turn: True to enable, False to disable.
         """
-        self._set_controller('OHCI', self._api.constants().USBControllerType_OHCI, turn)
-        print(f"[green]|INFO|{self.name}| USB controller is [cyan]{'on' if turn else 'off'}[/]")
+        self._set_controller('OHCI', 'USB', turn)
 
     def ehci_controller(self, turn: bool) -> None:
         """
         Enable or disable USB 2.0 (EHCI) controller.
         :param turn: True to enable, False to disable.
         """
-        self._set_controller('EHCI', self._api.constants().USBControllerType_EHCI, turn)
-        print(f"[green]|INFO|{self.name}| USB 2.0 (EHCI) controller is [cyan]{'on' if turn else 'off'}[/]")
+        self._set_controller('EHCI', 'USB 2.0 (EHCI)', turn)
 
     def xhci_controller(self, turn: bool) -> None:
         """
         Enable or disable USB 3.0 (xHCI) controller.
         :param turn: True to enable, False to disable.
         """
-        self._set_controller('XHCI', self._api.constants().USBControllerType_XHCI, turn)
-        print(f"[green]|INFO|{self.name}| USB 3.0 (xHCI) controller is [cyan]{'on' if turn else 'off'}[/]")
+        self._set_controller('XHCI', 'USB 3.0 (xHCI)', turn)
 
-    def _set_controller(self, name: str, controller_type: int, turn: bool) -> None:
+    def _set_controller(self, name: str, title: str, turn: bool) -> None:
         """
         Add or remove a USB controller of the given type.
-        :param name: Name given to the controller, VBoxManage uses the type name as well.
-        :param controller_type: Value of the USBControllerType enum.
+        :param name: Name of the type in the USBControllerType enum, the controller gets the same name.
+        :param title: Name of the controller shown in the messages.
         :param turn: True to add the controller, False to remove all controllers of this type.
         """
-        with self._api.write_session(self.info.machine) as machine:
+        controller_type = getattr(self._api.constants(), f'USBControllerType_{name}')
+
+        with self._settings(f"turn {'on' if turn else 'off'} the {title} controller") as machine:
             existing = [
-                controller for controller in self._api.array(machine, 'USBControllers')
+                controller.name for controller in self._api.array(machine, 'USBControllers')
                 if controller.type == controller_type
             ]
+            if turn and not existing:
+                machine.addUSBController(name, controller_type)
+            elif not turn:
+                for controller_name in existing:
+                    machine.removeUSBController(controller_name)
 
-            if turn:
-                if not existing:
-                    machine.addUSBController(name, controller_type)
-                return
-
-            for controller in existing:
-                machine.removeUSBController(controller.name)
+        print(f"[green]|INFO|{self.name}| {title} controller is [cyan]{'on' if turn else 'off'}[/]")

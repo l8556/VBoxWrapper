@@ -1,58 +1,37 @@
 # -*- coding: utf-8 -*-
-from rich.console import Console
+from datetime import datetime, timezone
 
-from ..api import VboxApi
-from ..commands import Commands
-from .info import Info
+from ..VMExceptions import VirtualMachinException
+from ..console import console
+from .machine_part import MachinePart
 
-console = Console()
 print = console.print
 
-class Snapshot:
+
+class Snapshot(MachinePart):
     """
     Class to manage snapshots of a virtual machine.
     """
 
-    _cmd = Commands()
-    _api = VboxApi
-
-    def __init__(self, info: Info):
-        self.info = info
-
-    @property
-    def name(self) -> str:
-        return self.info.name
-
     def list(self) -> list:
         """
         Get a list of snapshots for the virtual machine.
-        :return: List of snapshot names ordered from the root snapshot to the last child.
+        :return: List of snapshot names, every snapshot is followed by its children.
         """
-        machine = self.info.machine
-        if machine is None or not machine.snapshotCount:
+        if self.info.machine is None:
             return []
-
-        names = []
-        snapshots = [machine.findSnapshot('')]
-
-        while snapshots:
-            snapshot = snapshots.pop(0)
-            names.append(snapshot.name)
-            snapshots.extend(self._api.array(snapshot, 'children'))
-
-        return names
+        with self._errors("read the snapshots"):
+            return [snapshot.name for snapshot in self._snapshots()]
 
     def delete(self, name: str) -> None:
         """
         Delete a snapshot.
         :param name: Name of the snapshot to delete.
         """
-        with self._api.machine_session(self.info.machine) as machine:
-            snapshot = machine.findSnapshot(name)
-            self._api.wait_progress(
-                machine.deleteSnapshot(snapshot.id),
-                f"[red]|ERROR|{self.name}| Unable to delete the snapshot {name}"
-            )
+        action = f"delete the snapshot {name}"
+        with self._session(action) as session:
+            snapshot = session.machine.findSnapshot(name)
+            self._api.wait_progress(session.machine.deleteSnapshot(snapshot.id), self._error(action))
         print(f"[green]|INFO| Snapshot [cyan]{name}[/] deleted.")
 
     def restore(self, name: str = None) -> None:
@@ -60,13 +39,14 @@ class Snapshot:
         Restore a snapshot.
         :param name: Name of the snapshot to restore. If None, restore the most recent snapshot.
         """
-        with self._api.machine_session(self.info.machine) as machine:
-            snapshot = machine.findSnapshot(name) if name else machine.currentSnapshot
+        action = f"restore the snapshot {name or ''}".strip()
+        with self._session(action) as session:
+            # findSnapshot('') is the first snapshot of the machine, while no name means the current one
+            snapshot = session.machine.findSnapshot(name) if name else session.machine.currentSnapshot
+            if snapshot is None:
+                raise VirtualMachinException(f"{self._error(action)}: the machine has no snapshots")
             print(f"[green]|INFO|{self.name}| Restoring snapshot: [cyan]{snapshot.name}[/]")
-            self._api.wait_progress(
-                machine.restoreSnapshot(snapshot),
-                f"[red]|ERROR|{self.name}| Unable to restore the snapshot {snapshot.name}"
-            )
+            self._api.wait_progress(session.machine.restoreSnapshot(snapshot), self._error(action))
 
     def rename(self, old_name: str, new_name: str) -> None:
         """
@@ -74,8 +54,8 @@ class Snapshot:
         :param old_name: Current name of the snapshot.
         :param new_name: New name for the snapshot.
         """
-        with self._api.machine_session(self.info.machine) as machine:
-            machine.findSnapshot(old_name).name = new_name
+        with self._session(f"rename the snapshot {old_name}") as session:
+            session.machine.findSnapshot(old_name).name = new_name
         print(f"[green]|INFO| Snapshot [cyan]{old_name}[/] has been renamed to [cyan]{new_name}[/]")
 
     def take(self, name: str, description: str = '', pause: bool = True) -> None:
@@ -85,47 +65,59 @@ class Snapshot:
         :param description: Description of the new snapshot.
         :param pause: True to pause a running machine while the snapshot is taken.
         """
-        with self._api.machine_session(self.info.machine) as machine:
-            progress, _ = machine.takeSnapshot(name, description, pause)
-            self._api.wait_progress(progress, f"[red]|ERROR|{self.name}| Unable to take the snapshot {name}")
+        action = f"take the snapshot {name}"
+        with self._session(action) as session:
+            progress, _ = session.machine.takeSnapshot(name, description, pause)
+            self._api.wait_progress(progress, self._error(action))
 
     def get_snapshots_info(self) -> list:
         """
         Get information about the snapshots.
-        :return: List of snapshot information.
+        :return: List of dictionaries (uuid, name, created, description), every snapshot is followed by its children.
         """
-        return self.info.config_parser.get_snapshots_info()
+        if self.info.is_offline():
+            return self.info.config_parser.get_snapshots_info()
+
+        with self._errors("read the snapshots"):
+            return [self._describe(snapshot) for snapshot in self._snapshots()]
 
     def get_current_snapshot_info(self) -> dict:
         """
         Get information about the current snapshot.
-        :return: Dictionary with snapshot information (name, uuid, description, timestamp).
+        :return: Dictionary with snapshot information (uuid, name, created, description), empty without snapshots.
         """
-        return self.info.config_parser.get_current_snapshot_info()
+        if self.info.is_offline():
+            return self.info.config_parser.get_current_snapshot_info()
 
-    def get_current_snapshot_info_by_command(self) -> dict:
+        with self._errors("read the current snapshot"):
+            snapshot = self.machine.currentSnapshot
+            return self._describe(snapshot) if snapshot is not None else {}
+
+    def _snapshots(self):
         """
-        Get information about the current snapshot.
-        :return: Dictionary with snapshot information (name, uuid, description, timestamp).
+        Walk the snapshots of the machine from the root one.
+        :return: Generator of ISnapshot objects.
         """
-        def parse_value(line: str) -> str:
-            """Extract value from key=value line and remove quotes."""
-            return line.split('=', 1)[1].strip('"')
+        machine = self.machine
+        snapshots = [machine.findSnapshot('')] if machine.snapshotCount else []
 
-        output = self._cmd.get_output(f"{self._cmd.snapshot} {self.name} list --machinereadable")
-        snapshot_info = {}
-        output_list = output.splitlines()
+        while snapshots:
+            snapshot = snapshots.pop()
+            yield snapshot
+            snapshots.extend(reversed(self._api.array(snapshot, 'children')))
 
-        for line in output_list:
-            if line.startswith('CurrentSnapshotName='):
-                snapshot_info['name'] = parse_value(line)
-            elif line.startswith('CurrentSnapshotUUID='):
-                snapshot_info['uuid'] = parse_value(line)
-            elif line.startswith('CurrentSnapshotNode='):
-                snapshot_info['node'] = parse_value(line)
-
-        for line in output_list:
-            if line.startswith(snapshot_info['node'].replace('Name', 'Description')):
-                snapshot_info['description'] = parse_value(line)
-
-        return snapshot_info if snapshot_info else {}
+    @staticmethod
+    def _describe(snapshot) -> dict:
+        """
+        Describe a snapshot the way the .vbox file does.
+        :param snapshot: ISnapshot object.
+        :return: Dictionary with snapshot information.
+        """
+        # timeStamp is in milliseconds, the time in the .vbox file has no fraction of a second
+        created = datetime.fromtimestamp(int(snapshot.timeStamp) // 1000, timezone.utc)
+        return {
+            'uuid': str(snapshot.id).strip('{}'),
+            'name': snapshot.name,
+            'created': f'{created:%Y-%m-%dT%H:%M:%SZ}',
+            'description': snapshot.description,
+        }

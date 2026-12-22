@@ -12,11 +12,9 @@ requires-python = ">=3.12"
 classifiers=[
     'Operating System :: OS Independent',
     "Programming Language :: Python :: 3 :: Only",
-    'Programming Language :: Python :: 3.7',
-    'Programming Language :: Python :: 3.8',
-    'Programming Language :: Python :: 3.9',
-    'Programming Language :: Python :: 3.10',
-    'Programming Language :: Python :: 3.11',
+    'Programming Language :: Python :: 3.12',
+    'Programming Language :: Python :: 3.13',
+    'Programming Language :: Python :: 3.14',
     'Programming Language :: Python :: Implementation :: PyPy',
     'Programming Language :: Python :: Implementation :: CPython',
 ]
@@ -29,6 +27,9 @@ dependencies = [
 # that only import the package (CI, linters), so they are requested explicitly: vboxwrapper[api].
 [project.optional-dependencies]
 api = ["vboxapi"]
+
+[dependency-groups]
+dev = ["pytest"]
 
 [project.urls]
 Repository = "https://github.com/l8556/VBoxWrapper.git"

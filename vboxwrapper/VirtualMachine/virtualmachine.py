@@ -108,13 +108,18 @@ class VirtualMachine(MachinePart):
         Wait until a start of the machine is over, e.g. the one Ctrl+C has interrupted run() in.
         VirtualBox goes on with the start: for some seconds the machine is reported as powered off, only the
         session name tells that it has a process already, and it can not be powered off until it is running.
+        A failed start unlocks the machine, but leaves the name.
         """
         constants = self._api.constants()
         starting = (constants.MachineState_Starting, constants.MachineState_Restoring)
         deadline = time.monotonic() + 120
 
         with self._errors("wait until the virtual machine has started"):
-            while self.machine.sessionName and time.monotonic() < deadline:
+            while (
+                    self.machine.sessionName
+                    and self.machine.sessionState != constants.SessionState_Unlocked
+                    and time.monotonic() < deadline
+            ):
                 state = self.machine.state
                 if self._api.is_online(state) and state not in starting:
                     return

@@ -25,7 +25,7 @@ def machine(manager) -> MagicMock:
     machine.configure_mock(
         state=1, accessible=True, lastStateChange='1797105356012', stateFilePath='', description='', sessionName='',
         groups=['/a', '/b'], USBControllers=[Object(type='XHCI')], sharedFolders=[], currentSnapshot=None,
-        keyboardHIDType='PS2Keyboard', id='{1}', settingsFilePath=__file__,
+        keyboardHIDType='PS2Keyboard', dnDMode='HostToGuest', id='{1}', settingsFilePath=__file__,
         storageControllers=[Object(
             name='SATA', controllerType='IntelAhci', instance=0, maxPortCount=30, portCount=3,
             maxDevicesPerPortCount=1, bootable=True
@@ -54,10 +54,12 @@ def read(_machine) -> dict:
 
 
 def test_system(machine):
+    # COM finds DnDMode as well, XPCOM only the exact name
     settings = read(machine)
     assert {
         'VMState': 'poweroff', 'VMStateChangeTime': '2026-12-12T19:55:56.012000000', 'encryption': 'disabled',
-        'groups': '/a,/b', 'usb': 'off', 'xhci': 'on', 'hidkeyboard': 'ps2kbd', 'UUID': '1',
+        'groups': '/a,/b', 'usb': 'off', 'xhci': 'on', 'hidkeyboard': 'ps2kbd',
+        'draganddrop': 'hosttoguest', 'UUID': '1',
         'boot1': 'floppy', 'boot2': 'disk', 'boot3': 'net', 'boot4': 'none',
         'uart1': 'off', 'uart2': 'off', 'lpt1': 'off', 'nic1': 'none', 'nic2': 'none',
     }.items() <= settings.items()

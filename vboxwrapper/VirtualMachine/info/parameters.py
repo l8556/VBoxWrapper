@@ -142,7 +142,7 @@ def _read_system(machine) -> dict:
         'audio_in': _on_off(audio.enabledIn),
         'clipboard': _enum('ClipboardMode', machine.clipboardMode),
         'clipboard_file_transfers': _on_off(machine.clipboardFileTransfersEnabled),
-        'draganddrop': _enum('DnDMode', machine.DnDMode),
+        'draganddrop': _enum('DnDMode', machine.dnDMode),
         'vrde': _on_off(machine.VRDEServer.enabled),
         'usb': _on_off('OHCI' in usb_types),
         'ehci': _on_off('EHCI' in usb_types),

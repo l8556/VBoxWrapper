@@ -2,6 +2,7 @@
 """What the classes of a machine ask VirtualBox for."""
 import os
 import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -81,12 +82,26 @@ class TestPower:
         VirtualMachine('vm').stop()
         assert not later and machine.state == 1
 
-    def test_stop_during_a_start_that_fails(self, manager, machine, monkeypatch):
-        machine.sessionState, machine.sessionName = 'SessionState_Spawning', 'headless'
-        monkeypatch.setattr('time.sleep', lambda _seconds: machine.configure_mock(
-            sessionState='SessionState_Unlocked', sessionName=''
-        ))
+    @pytest.mark.parametrize('state, pauses', [('Spawning', 1), ('Unlocked', 0)])
+    def test_stop_of_a_start_that_fails(self, manager, machine, no_sleep, monkeypatch, state, pauses):
+        """VirtualBox unlocks the machine, but keeps the name of its session."""
+        machine.sessionState, machine.sessionName = f'SessionState_{state}', 'headless'
+        pause = time.sleep
+
+        def sleep(seconds):
+            machine.sessionState = 'SessionState_Unlocked'
+            pause(seconds)
+
+        monkeypatch.setattr('time.sleep', sleep)
         VirtualMachine('vm').stop()
+        assert len(no_sleep) == pauses
+        manager.openMachineSession.assert_not_called()
+
+    @pytest.mark.parametrize('session, name, seconds', [('Spawning', 'headless', 120), ('Locked', '', 0)])
+    def test_stop_does_not_wait_forever(self, manager, machine, no_sleep, session, name, seconds):
+        machine.sessionState, machine.sessionName = f'SessionState_{session}', name
+        VirtualMachine('vm').stop(wait_until_shutdown=False)
+        assert sum(no_sleep) == seconds
         manager.openMachineSession.assert_not_called()
 
     def test_stop_of_a_machine_that_is_off(self, manager, machine):

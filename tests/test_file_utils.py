@@ -20,7 +20,7 @@ def guest(manager, no_sleep) -> MagicMock:
     guest.session = guest.createSession.return_value
     guest.session.waitFor.return_value = STARTED
     done = MagicMock(completed=True, resultCode=0)
-    for name in ('fileCopyToGuest', 'fileCopyFromGuest', 'directoryCopyToGuest', 'directoryCopyFromGuest'):
+    for name in ('fileCopyToGuest', 'fileCopyFromGuest'):
         getattr(guest.session, name).return_value = done
     return guest
 
@@ -39,6 +39,32 @@ def process(*stdout: bytes, exit_code: int = 0) -> MagicMock:
         read=lambda handle, _size, _timeout: chunks[handle].pop() if chunks[handle] else b'',
         write=MagicMock(side_effect=lambda _handle, _flag, data, _timeout: len(data))
     )
+
+
+NO_MORE = ApiError('No more entries', 0x80BB0001)
+
+
+def guest_directory(*entries) -> MagicMock:
+    """An open guest directory: read() returns the given (name, type) or raises the given error."""
+    objects = []
+    for entry in entries:
+        if isinstance(entry, tuple):
+            name, kind = entry
+            entry = MagicMock(type=f'FsObjType_{kind}')
+            entry.name = name
+        objects.append(entry)
+    return MagicMock(read=MagicMock(side_effect=[*objects, NO_MORE, NO_MORE]))
+
+
+def link(path, target) -> None:
+    """Make a symbolic link. Windows allows it only to some users, but a junction to everyone."""
+    try:
+        path.symlink_to(target, target_is_directory=target.is_dir())
+    except OSError as error:
+        if not target.is_dir():
+            pytest.skip(str(error))
+        import _winapi
+        _winapi.CreateJunction(str(target), str(path))
 
 
 class TestLogin:
@@ -87,23 +113,124 @@ class TestCopy:
         assert guest.createSession.call_args.args[:2] == ('user', 'secret')
         guest.session.close.assert_called_once_with()
 
-    @pytest.mark.parametrize('remote_path', ['/tmp/new/dir', '/tmp/new/dir/'])
-    def test_directory_goes_into_the_existing_one(self, guest, files, tmp_path, remote_path):
-        assert files.copy_to(str(tmp_path), remote_path).returncode == 0
-        assert guest.session.directoryCreate.call_args.args[0] == remote_path
-        source, destination, flags = guest.session.directoryCopyToGuest.call_args.args
-        # without the separator the directory itself is put into a destination that ends with one
-        assert (source, destination) == (f'{tmp_path}{os.sep}', remote_path)
-        assert {'DirectoryCopyFlag_CopyIntoExisting', 'DirectoryCopyFlag_Recursive'} <= set(flags)
+    @staticmethod
+    def copied(copy: MagicMock) -> dict:
+        return {call.args[0]: call.args[1] for call in copy.call_args_list}
 
-    @pytest.mark.parametrize('is_directory', [True, False])
-    def test_missing_host_directories_are_created(self, guest, files, tmp_path, is_directory):
-        guest.session.directoryExists.return_value = is_directory
+    @pytest.mark.parametrize('remote_path', ['/tmp/new', '/tmp/new/'])
+    def test_directory_to_the_guest(self, guest, files, tmp_path, remote_path):
+        (tmp_path / 'sub' / 'empty').mkdir(parents=True)
+        for name in ('a.txt', 'sub/b.txt'):
+            (tmp_path / name).touch()
+        assert files.copy_to(str(tmp_path), remote_path).returncode == 0
+        assert {call.args[0] for call in guest.session.directoryCreate.call_args_list} == {
+            remote_path, '/tmp/new/sub', '/tmp/new/sub/empty'
+        }
+        assert self.copied(guest.session.fileCopyToGuest) == {
+            str(tmp_path / 'a.txt'): '/tmp/new/a.txt', str(tmp_path / 'sub' / 'b.txt'): '/tmp/new/sub/b.txt'
+        }
+        assert guest.createSession.call_count == 1
+
+    def test_links_of_a_host_directory(self, guest, files, tmp_path):
+        """VirtualBox itself leaves out the links to files and fails on the links to directories."""
+        source, other = tmp_path / 'source', tmp_path / 'other'
+        for directory in (source / 'sub', other):
+            directory.mkdir(parents=True)
+        (other / 'real.txt').touch()
+        for name, target in {'one': other, 'two': other, 'sub/loop': source, 'sub/loop2': source / 'sub'}.items():
+            link(source / name, target)
+        assert files.copy_to(str(source), '/tmp/x').returncode == 0
+        real = os.path.realpath(other / 'real.txt')
+        assert sorted((call.args[1], os.path.realpath(call.args[0]))
+                      for call in guest.session.fileCopyToGuest.call_args_list) == [
+            ('/tmp/x/one/real.txt', real), ('/tmp/x/two/real.txt', real)
+        ]
+
+    @pytest.mark.parametrize('broken', [False, True])
+    def test_link_to_a_file(self, guest, files, tmp_path, broken):
+        source, target = tmp_path / 'source', tmp_path / 'real.txt'
+        source.mkdir()
+        target.touch()
+        link(source / 'link', target)
+        if broken:  # VirtualBox gets the missing path and refuses it
+            target.unlink()
+        files.copy_to(str(source), '/tmp/x')
+        # the flag is for a link in the guest that is in the place of the file
+        guest.session.fileCopyToGuest.assert_called_once_with(
+            os.path.realpath(target), '/tmp/x/link', ['FileCopyFlag_FollowLinks']
+        )
+
+    @pytest.mark.skipif(not hasattr(os, 'mkfifo'), reason='there are no such files on Windows')
+    def test_pipe_is_left_out(self, guest, files, tmp_path):
+        os.mkfifo(tmp_path / 'pipe')
+        assert files.copy_to(str(tmp_path), '/tmp/x').returncode == 0
+        guest.session.fileCopyToGuest.assert_not_called()
+
+    def test_failure_ends_the_copy_of_a_directory(self, guest, files, tmp_path):
+        for name in ('sub/a', 'sub/b'):
+            (tmp_path / name).parent.mkdir(exist_ok=True)
+            (tmp_path / name).touch()
+        guest.session.fileCopyToGuest.return_value = MagicMock(
+            completed=True, resultCode=1, errorInfo=SimpleNamespace(text='No space left')
+        )
+        result = files.copy_to(str(tmp_path), '/tmp/x')
+        assert result.returncode == 1 and 'No space left' in result.stderr
+        assert guest.session.fileCopyToGuest.call_count == 1
+
+    @pytest.mark.parametrize('remote_path', ['/tmp/x', '/tmp/x/'])
+    def test_directory_from_the_guest(self, guest, files, tmp_path, remote_path):
+        directories = {
+            remote_path: guest_directory(
+                ('.', 'Directory'), ('..', 'Directory'), ('a.txt', 'File'), ('c:', 'Symlink'), ('sub', 'Directory')
+            ),
+            # the old Guest Additions may report the end too early
+            '/tmp/x/sub': guest_directory(('empty', 'Directory'), NO_MORE, ('b.txt', 'File'), NO_MORE, ('c', 'File')),
+            '/tmp/x/sub/empty': guest_directory(('.', 'Directory'), ('..', 'Directory')),
+        }
+        directories['/tmp/x/sub'].close.side_effect = ApiError('Not supported')
+        guest.session.directoryOpen.side_effect = lambda path, *options: options == ('', []) and directories[path]
+        destination = tmp_path / 'new' / 'x'
+        assert files.copy_from(remote_path, str(destination)).returncode == 0
+        assert self.copied(guest.session.fileCopyFromGuest) == {
+            '/tmp/x/a.txt': str(destination / 'a.txt'), '/tmp/x/sub/b.txt': str(destination / 'sub' / 'b.txt'),
+            '/tmp/x/sub/c': str(destination / 'sub' / 'c')
+        }
+        assert (destination / 'sub' / 'empty').is_dir()
+        for directory in directories.values():
+            directory.close.assert_called_once_with()
+
+    def test_guest_directory_that_cannot_be_read(self, guest, files, tmp_path):
+        broken = guest_directory(('a', 'File'), ApiError('Access denied'))
+        guest.session.directoryOpen.side_effect = [guest_directory(('sub', 'Directory')), broken]
+        result = files.copy_from('/root', str(tmp_path))
+        assert result.returncode == 1 and 'Access denied' in result.stderr
+        guest.session.fileCopyFromGuest.assert_not_called()
+        broken.close.assert_called_once_with()
+
+    def test_guest_file_that_cannot_be_read(self, guest, files, tmp_path):
+        guest.session.directoryOpen.return_value = guest_directory(('a', 'File'), ('b', 'File'))
+        guest.session.fileCopyFromGuest.side_effect = ApiError('Access denied')
+        result = files.copy_from('/tmp/x', str(tmp_path))
+        assert result.returncode == 1 and 'Access denied' in result.stderr
+        assert guest.session.fileCopyFromGuest.call_count == 1
+
+    @pytest.mark.parametrize('kind', ['File', 'Directory'])
+    @pytest.mark.parametrize('name', [f'..{os.sep}evil', pytest.param(
+        'C:evil', marks=pytest.mark.skipif(os.name != 'nt', reason='it is a usual name there')
+    )])
+    def test_guest_name_that_is_a_path_on_the_host(self, guest, files, tmp_path, name, kind):
+        guest.session.directoryOpen.return_value = guest_directory((name, kind))
+        result = files.copy_from('/tmp/x', str(tmp_path / 'x'))
+        assert result.returncode == 1 and 'evil' in result.stderr
+        assert os.listdir(tmp_path) == ['x']
+        guest.session.fileCopyFromGuest.assert_not_called()
+
+    def test_file_from_the_guest_into_a_missing_directory(self, guest, files, tmp_path):
+        guest.session.directoryExists.return_value = False
         destination = tmp_path / 'a' / 'b'
         assert files.copy_from('/tmp/x', str(destination)).returncode == 0
-        copy = guest.session.directoryCopyFromGuest if is_directory else guest.session.fileCopyFromGuest
-        assert copy.call_args.args[:2] == ('/tmp/x/' if is_directory else '/tmp/x', str(destination))
-        assert (destination if is_directory else destination.parent).is_dir()
+        assert guest.session.fileCopyFromGuest.call_args.args[:2] == ('/tmp/x', str(destination))
+        assert destination.parent.is_dir()
 
     def test_missing_guest_path_is_reported(self, guest, files, tmp_path):
         guest.session.directoryExists.side_effect = ApiError('No such file or directory')
@@ -135,10 +262,10 @@ class TestCreateDir:
 
 class TestRunCmd:
     def test_output_and_exit_code(self, guest, files, capsys):
-        guest.session.processCreate.return_value = process('[bold]вывод\n'.encode(), exit_code=3)
+        guest.session.processCreate.return_value = process('[bold]вывод :x:\n'.encode(), exit_code=3)
         result = files.run_cmd('ls', env={'A': '1'})
-        assert (result.args, result.returncode, result.stdout, result.stderr) == ('ls', 3, '[bold]вывод', '')
-        assert '[bold]вывод' in capsys.readouterr().out
+        assert (result.args, result.returncode, result.stdout, result.stderr) == ('ls', 3, '[bold]вывод :x:', '')
+        assert '[bold]вывод :x:' in capsys.readouterr().out
         executable, arguments, _, environment, _, _ = guest.session.processCreate.call_args.args
         assert (executable, arguments) == ('/bin/bash', ['bash', '-l', '-c', 'ls'])
         assert {'A=1', 'HOME=/home/user'} <= set(environment)
@@ -146,10 +273,11 @@ class TestRunCmd:
     @pytest.mark.parametrize('status_bar', [True, False])
     def test_output_the_console_cannot_show(self, guest, files, monkeypatch, status_bar):
         monkeypatch.setattr(sys, 'stdout', io.TextIOWrapper(io.BytesIO(), encoding='cp1251'))
-        for output in ('✔ done [/x]', 'plain'):
+        for output in ('✔ done [/x]', 'user:x:1000', 'plain'):
             guest.session.processCreate.return_value = process(output.encode())
             result = files.run_cmd("grep '[/a]' ✔", status_bar=status_bar)
             assert (result.returncode, result.stdout) == (0, output)
+        assert 'nope :x:' in files.copy_to('nope :x:', '/tmp').stderr
 
     def test_character_cut_between_two_reads(self, guest, files):
         data = 'привет'.encode()

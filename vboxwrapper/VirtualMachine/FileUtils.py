@@ -1,13 +1,14 @@
 # -*- coding: utf-8 -*-
 import codecs
 import ntpath
+import posixpath
 import re
 import shlex
 import time
 from collections import deque
 from contextlib import contextmanager, nullcontext, suppress
-from os import makedirs
-from os.path import abspath, dirname, exists, isdir, join
+from os import listdir, makedirs
+from os.path import abspath, basename, dirname, exists, isdir, isfile, islink, join, realpath
 from subprocess import CompletedProcess
 from typing import Callable
 from uuid import uuid4
@@ -46,9 +47,9 @@ class FileUtils:
     _STDIN_HANDLE = 0
     _STDOUT_HANDLE = 1
     _STDERR_HANDLE = 2
-    # The output of a guest is plain text: markup of rich must not be read out of a log line, and
-    # the highlighter and the line wrapping only cost time on a long log.
-    _OUTPUT_CONSOLE = Console(soft_wrap=True, markup=False, highlight=False)
+    # The output of a guest is plain text: markup and emoji codes of rich must not be read out of a log
+    # line, and the highlighter and the line wrapping only cost time on a long log.
+    _OUTPUT_CONSOLE = Console(soft_wrap=True, markup=False, emoji=False, highlight=False)
     # Executable and arguments of the shells the commands can be executed with.
     # Linux uses a login shell (-l) so PATH and other profile settings of the user are loaded;
     # the guest control alone does not apply the Linux user profile the way it does on Windows.
@@ -84,6 +85,7 @@ class FileUtils:
     def copy_to(self, local_path: str, remote_path: str) -> CompletedProcess:
         """
         Copy a file or the contents of a directory from the host to the virtual machine.
+        Symbolic links inside a directory are replaced by the files and directories they lead to.
         :param local_path: Source path.
         :param remote_path: Destination path.
         :return: CompletedProcess with the return code of the operation.
@@ -95,20 +97,8 @@ class FileUtils:
             return self._failed(command, f"|ERROR|{self.name}| Path not found: {source}")
 
         def copy(guest_session, error_message: str) -> None:
-            constants = self._api.constants()
-            if isdir(source):
-                self._create_dir(guest_session, remote_path)
-                # The separator after the source asks for its contents. Without it VirtualBox puts the
-                # directory itself into a destination that ends with a separator.
-                progress = guest_session.directoryCopyToGuest(join(source, ''), remote_path, [
-                    constants.DirectoryCopyFlag_CopyIntoExisting,
-                    constants.DirectoryCopyFlag_Recursive,
-                    # without the flag the files behind the links are left out silently
-                    constants.DirectoryCopyFlag_FollowLinks,
-                ])
-            else:
-                progress = guest_session.fileCopyToGuest(source, remote_path, [constants.FileCopyFlag_None])
-            self._api.wait_progress(progress, error_message)
+            copy_source = self._copy_dir_to if isdir(source) else self._copy_file_to
+            copy_source(guest_session, source, remote_path, error_message)
 
         return self._perform(command, f"copy {source}", copy)
 
@@ -123,19 +113,11 @@ class FileUtils:
         destination = abspath(local_path)
 
         def copy(guest_session, error_message: str) -> None:
-            constants = self._api.constants()
             if self._is_guest_directory(guest_session, remote_path):
-                makedirs(destination, exist_ok=True)
-                # The separator after the source asks for its contents, see copy_to
-                contents = remote_path if remote_path.endswith(('/', '\\')) else f'{remote_path}/'
-                progress = guest_session.directoryCopyFromGuest(contents, destination, [
-                    constants.DirectoryCopyFlag_CopyIntoExisting,
-                    constants.DirectoryCopyFlag_Recursive,
-                ])
+                self._copy_dir_from(guest_session, remote_path, destination, error_message)
             else:
                 makedirs(dirname(destination), exist_ok=True)
-                progress = guest_session.fileCopyFromGuest(remote_path, destination, [constants.FileCopyFlag_None])
-            self._api.wait_progress(progress, error_message)
+                self._copy_file_from(guest_session, remote_path, destination, error_message)
 
         return self._perform(f"copy {remote_path} from the guest: {destination}", f"copy {remote_path}", copy)
 
@@ -277,6 +259,90 @@ class FileUtils:
             guest_session.close()
         # Rapid reopen on Linux GA frequently yields VERR_DUPLICATE without this pause.
         time.sleep(1.0)
+
+    # Directories are copied file by file: directoryCopyToGuest leaves out the links to files, and on Windows
+    # a link to a directory fails it; directoryCopyFromGuest fails with the Guest Additions older than 7.1.
+
+    def _copy_dir_to(
+            self, guest_session, source: str, remote_path: str, error_message: str, parents: tuple = ()
+    ) -> None:
+        """
+        Copy the contents of a host directory to the guest.
+        :param guest_session: Started IGuestSession.
+        :param source: Directory of the host.
+        :param remote_path: Directory of the guest, created when it is missing.
+        :param error_message: Message of an error.
+        :param parents: Real paths of the directories this one is being copied with.
+        """
+        self._create_dir(guest_session, remote_path)
+        parents = (*parents, realpath(source))
+        for name in listdir(source):
+            path, target = join(source, name), posixpath.join(remote_path, name)  # Windows guests take '/' too
+            if islink(path):
+                path = realpath(path)  # VirtualBox refuses to copy a link
+            if isdir(path):
+                if realpath(path) not in parents:  # a link to a parent would be followed without an end
+                    self._copy_dir_to(guest_session, path, target, error_message, parents)
+            elif isfile(path) or not exists(path):  # not a pipe or a socket; a broken link has to be an error
+                self._copy_file_to(guest_session, path, target, error_message, follow_links=True)
+
+    def _copy_dir_from(self, guest_session, remote_path: str, destination: str, error_message: str) -> None:
+        """
+        Copy the contents of a guest directory to the host.
+        :param guest_session: Started IGuestSession.
+        :param remote_path: Directory of the guest.
+        :param destination: Directory of the host, created when it is missing.
+        :param error_message: Message of an error.
+        """
+        constants = self._api.constants()
+        copy = {constants.FsObjType_Directory: self._copy_dir_from, constants.FsObjType_File: self._copy_file_from}
+        makedirs(destination, exist_ok=True)
+        for name, kind in self._list_guest_dir(guest_session, remote_path):
+            if kind not in copy:
+                continue
+            if basename(name) != name:  # a Linux guest allows 'C:\x', which leads out of the directory on Windows
+                raise VboxException(f"{error_message}: the host does not allow the name {name}")
+            copy[kind](guest_session, posixpath.join(remote_path, name), join(destination, name), error_message)
+
+    def _copy_file_to(
+            self, guest_session, source: str, remote_path: str, error_message: str, follow_links: bool = False
+    ) -> None:
+        constants = self._api.constants()
+        # without the flag VirtualBox refuses to write a file of the guest through a link
+        flag = constants.FileCopyFlag_FollowLinks if follow_links else constants.FileCopyFlag_None
+        self._api.wait_progress(guest_session.fileCopyToGuest(source, remote_path, [flag]), error_message)
+
+    def _copy_file_from(self, guest_session, remote_path: str, destination: str, error_message: str) -> None:
+        progress = guest_session.fileCopyFromGuest(remote_path, destination, [self._api.constants().FileCopyFlag_None])
+        self._api.wait_progress(progress, error_message)
+
+    def _list_guest_dir(self, guest_session, path: str) -> list[tuple]:
+        """
+        List a guest directory.
+        :param guest_session: Started IGuestSession.
+        :param path: Directory of the guest.
+        :return: Name and FsObjType of every entry.
+        """
+        manager, entries, ends = self._api.manager(), [], 0
+        directory = guest_session.directoryOpen(path, '', [])
+        try:
+            # With the Guest Additions older than 7.1 VirtualBox may report the end between two entries
+            # of a long list and go on with the next read, only the real end is reported again.
+            while ends < 2:
+                try:
+                    entry = directory.read()
+                except manager.oXcptClass as error:
+                    if not manager.xcptIsEqual(error, manager.constants.VBOX_E_OBJECT_NOT_FOUND):
+                        raise
+                    ends += 1
+                    continue
+                ends = 0
+                if entry.name not in ('.', '..'):
+                    entries.append((entry.name, entry.type))
+        finally:
+            with suppress(manager.oXcptClass):
+                directory.close()
+        return entries
 
     def _create_dir(self, guest_session, path: str) -> None:
         """

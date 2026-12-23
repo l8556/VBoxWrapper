@@ -255,7 +255,9 @@ print(result.returncode, result.stdout, result.stderr)
 ```
 
 A directory is copied with its contents into the given one, which is created
-when it is missing. Symbolic links inside a guest directory are skipped.
+when it is missing. Symbolic links inside a host directory are replaced by the
+files and directories they lead to (a broken one is an error), those inside a
+guest directory are skipped.
 
 ## Examples
 

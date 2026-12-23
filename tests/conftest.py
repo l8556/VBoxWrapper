@@ -24,6 +24,7 @@ class Constants(SimpleNamespace):
     MachineState_PoweredOff = 1
     MachineState_Running = MachineState_FirstOnline = 5
     MachineState_Paused = 6
+    MachineState_Starting = 10
     MachineState_Stopping = MachineState_LastOnline = 11
 
     def __getattr__(self, name: str) -> str:

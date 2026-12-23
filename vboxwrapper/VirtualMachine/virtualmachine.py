@@ -83,11 +83,13 @@ class VirtualMachine(MachinePart):
     def stop(self, wait_until_shutdown: bool = True) -> None:
         """
         Power off the virtual machine without asking the guest OS.
+        A machine that is being started is powered off as soon as it is running.
 
         :param wait_until_shutdown: If True, the method waits until the virtual machine
         has shut down completely before returning. If False, it returns immediately after sending the poweroff command.
         :return: None
         """
+        self._wait_until_started()
         state = self._state()
         if self._api.is_online(state):
             print(f"[green]|INFO|{self.name}| Shutting down the virtual machine")
@@ -100,6 +102,23 @@ class VirtualMachine(MachinePart):
 
         if wait_until_shutdown:
             self.wait_until_shutdown()
+
+    def _wait_until_started(self) -> None:
+        """
+        Wait until a start of the machine is over, e.g. the one Ctrl+C has interrupted run() in.
+        VirtualBox goes on with the start: for some seconds the machine is reported as powered off, only the
+        session name tells that it has a process already, and it can not be powered off until it is running.
+        """
+        constants = self._api.constants()
+        starting = (constants.MachineState_Starting, constants.MachineState_Restoring)
+        deadline = time.monotonic() + 120
+
+        with self._errors("wait until the virtual machine has started"):
+            while self.machine.sessionName and time.monotonic() < deadline:
+                state = self.machine.state
+                if self._api.is_online(state) and state not in starting:
+                    return
+                time.sleep(0.5)
 
     def _power_down(self) -> None:
         """

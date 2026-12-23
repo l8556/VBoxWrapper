@@ -15,7 +15,8 @@ def machine(manager) -> MagicMock:
     """A registered machine that is off."""
     machine = manager.getVirtualBox().findMachine.return_value
     machine.configure_mock(
-        name='vm', id='{1}', state=1, accessible=True, sessionState='SessionState_Unlocked', settingsFilePath='vm.vbox'
+        name='vm', id='{1}', state=1, accessible=True, sessionState='SessionState_Unlocked', sessionName='',
+        settingsFilePath='vm.vbox'
     )
     return machine
 
@@ -61,6 +62,32 @@ class TestPower:
         monkeypatch.setattr('time.sleep', lambda _seconds: machine.configure_mock(state=1))
         VirtualMachine('vm').stop()
         assert machine.state == 1
+
+    def test_stop_during_a_start_waits_for_its_end(self, manager, machine, finished, monkeypatch):
+        """Ctrl+C in run() leaves the machine to VirtualBox, which goes on starting it."""
+        machine.sessionState, machine.sessionName = 'SessionState_Spawning', 'headless'
+        later = [(1, 'SessionState_Locked'), (10, 'SessionState_Locked'), (5, 'SessionState_Locked')]
+
+        def sleep(_seconds):
+            machine.state, machine.sessionState = later.pop(0)
+
+        def power_down():
+            assert machine.state == 5
+            machine.configure_mock(state=1, sessionState='SessionState_Unlocked', sessionName='')
+            return finished
+
+        manager.openMachineSession.return_value.console.powerDown.side_effect = power_down
+        monkeypatch.setattr('time.sleep', sleep)
+        VirtualMachine('vm').stop()
+        assert not later and machine.state == 1
+
+    def test_stop_during_a_start_that_fails(self, manager, machine, monkeypatch):
+        machine.sessionState, machine.sessionName = 'SessionState_Spawning', 'headless'
+        monkeypatch.setattr('time.sleep', lambda _seconds: machine.configure_mock(
+            sessionState='SessionState_Unlocked', sessionName=''
+        ))
+        VirtualMachine('vm').stop()
+        manager.openMachineSession.assert_not_called()
 
     def test_stop_of_a_machine_that_is_off(self, manager, machine):
         VirtualMachine('vm').stop()

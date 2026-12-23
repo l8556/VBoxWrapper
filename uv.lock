@@ -147,6 +147,7 @@ api = [
 [package.dev-dependencies]
 dev = [
     { name = "pytest" },
+    { name = "pywin32", marker = "sys_platform == 'win32'" },
 ]
 
 [package.metadata]
@@ -157,4 +158,7 @@ requires-dist = [
 provides-extras = ["api"]
 
 [package.metadata.requires-dev]
-dev = [{ name = "pytest" }]
+dev = [
+    { name = "pytest" },
+    { name = "pywin32", marker = "sys_platform == 'win32'", specifier = ">=306" },
+]

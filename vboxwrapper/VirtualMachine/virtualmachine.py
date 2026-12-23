@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 import os
 import shutil
+import sys
 import time
+from pathlib import Path
 from typing import Optional
 
 from ..VMExceptions import VboxException, VirtualMachinException
@@ -57,10 +59,13 @@ class VirtualMachine(MachinePart):
 
         print(f"[green]|INFO|{self.name}| Starting VirtualMachine")
         action = "start VirtualMachine"
+        # The window is opened by VBoxSVC, which may have been started outside the desktop of the user.
+        display = ('DISPLAY', 'XAUTHORITY') if sys.platform == 'linux' else ()
+        environment = [f'{name}={os.environ[name]}' for name in display if name in os.environ]
         with self._errors(action):
             session = self._api.manager().getSessionObject()
             try:
-                progress = self.machine.launchVMProcess(session, 'headless' if headless else 'gui', [])
+                progress = self.machine.launchVMProcess(session, 'headless' if headless else 'gui', environment)
                 self._api.wait_progress(progress, self._error(action))
             finally:
                 self._api.close_session(session)
@@ -100,8 +105,8 @@ class VirtualMachine(MachinePart):
                 f"(state: {self._api.state_name(state)})"
             )
 
-        if wait_until_shutdown:
-            self.wait_until_shutdown()
+        if wait_until_shutdown and not self.wait_until_shutdown():
+            print(f"[yellow]|WARNING|{self.name}| VirtualMachine is still running or locked by another program")
 
     def _wait_until_started(self) -> None:
         """
@@ -191,7 +196,7 @@ class VirtualMachine(MachinePart):
 
     def change_guest_password(self, new_password: str, username: str, password: str) -> None:
         """
-        Change the guest password of the virtual machine.
+        Change the password of a user of a Linux guest.
         Both passwords travel through the standard input of passwd, so they show up neither on
         the command line of the host nor on the one of the guest.
         :param new_password: New password.
@@ -200,11 +205,13 @@ class VirtualMachine(MachinePart):
         """
         from .FileUtils import FileUtils  # imported here as FileUtils needs this module
 
+        # passwd asks root for no current password, and some guests let nobody else give a name to it
+        current = '' if username == 'root' else f'{password}\n'
         result = FileUtils(vm_id=self, username=username, password=password).run_cmd(
-            f'passwd {username}',
+            'passwd',
             stdout=False,
             stderr=False,
-            stdin=f'{password}\n{new_password}\n{new_password}'
+            stdin=f'{current}{new_password}\n{new_password}'
         )
 
         if result.returncode != 0:
@@ -343,8 +350,11 @@ class VirtualMachine(MachinePart):
         :param move_files: True to move the files left there to the new directory.
         :param delete: True to delete the directory when nothing is left in it.
         """
+        new_dir = Path(self.vm_dir).resolve()
         for item in os.listdir(old_dir) if move_files else []:
             old_path, new_path = os.path.join(old_dir, item), os.path.join(self.vm_dir, item)
+            if new_dir.is_relative_to(Path(old_path).resolve()):  # it would be copied into itself without an end
+                continue
             try:
                 if os.path.isdir(old_path):
                     shutil.copytree(old_path, new_path, dirs_exist_ok=True)

@@ -11,6 +11,9 @@ print = console.print
 class Snapshot(MachinePart):
     """
     Class to manage snapshots of a virtual machine.
+
+    A snapshot is given by its name or UUID. Several snapshots may have the same name, VirtualBox takes the
+    one that comes first in list(), usually the oldest: pass the UUID from get_snapshots_info() to get another.
     """
 
     def list(self) -> list:
@@ -26,23 +29,22 @@ class Snapshot(MachinePart):
     def delete(self, name: str) -> None:
         """
         Delete a snapshot.
-        :param name: Name of the snapshot to delete.
+        :param name: Name or UUID of the snapshot to delete.
         """
         action = f"delete the snapshot {name}"
         with self._session(action) as session:
-            snapshot = session.machine.findSnapshot(name)
+            snapshot = self._find(session.machine, name, action)
             self._api.wait_progress(session.machine.deleteSnapshot(snapshot.id), self._error(action))
         print(f"[green]|INFO| Snapshot [cyan]{name}[/] deleted.")
 
     def restore(self, name: str = None) -> None:
         """
         Restore a snapshot.
-        :param name: Name of the snapshot to restore. If None, restore the most recent snapshot.
+        :param name: Name or UUID of the snapshot to restore. If None, restore the current snapshot.
         """
         action = f"restore the snapshot {name or ''}".strip()
         with self._session(action) as session:
-            # findSnapshot('') is the first snapshot of the machine, while no name means the current one
-            snapshot = session.machine.findSnapshot(name) if name else session.machine.currentSnapshot
+            snapshot = self._find(session.machine, name, action) if name else session.machine.currentSnapshot
             if snapshot is None:
                 raise VirtualMachinException(f"{self._error(action)}: the machine has no snapshots")
             print(f"[green]|INFO|{self.name}| Restoring snapshot: [cyan]{snapshot.name}[/]")
@@ -51,11 +53,12 @@ class Snapshot(MachinePart):
     def rename(self, old_name: str, new_name: str) -> None:
         """
         Rename a snapshot.
-        :param old_name: Current name of the snapshot.
+        :param old_name: Current name or UUID of the snapshot.
         :param new_name: New name for the snapshot.
         """
-        with self._session(f"rename the snapshot {old_name}") as session:
-            session.machine.findSnapshot(old_name).name = new_name
+        action = f"rename the snapshot {old_name}"
+        with self._session(action) as session:
+            self._find(session.machine, old_name, action).name = new_name
         print(f"[green]|INFO| Snapshot [cyan]{old_name}[/] has been renamed to [cyan]{new_name}[/]")
 
     def take(self, name: str, description: str = '', pause: bool = True) -> None:
@@ -92,6 +95,18 @@ class Snapshot(MachinePart):
         with self._errors("read the current snapshot"):
             snapshot = self.machine.currentSnapshot
             return self._describe(snapshot) if snapshot is not None else {}
+
+    def _find(self, machine, name: str, action: str):
+        """
+        Find a snapshot.
+        :param machine: IMachine object to look in.
+        :param name: Name or UUID of the snapshot.
+        :param action: What the snapshot is needed for, used in the message of an error.
+        :return: ISnapshot object.
+        """
+        if not name:  # findSnapshot('') is the first snapshot of the machine
+            raise VirtualMachinException(f"{self._error(action)}: the name of the snapshot is empty")
+        return machine.findSnapshot(name)
 
     def _snapshots(self):
         """

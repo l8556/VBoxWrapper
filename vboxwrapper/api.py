@@ -49,8 +49,10 @@ class VboxApi:
         thread to it.
         :return: Initialized VirtualBox manager.
         """
-        if getattr(cls.__local, 'attached', False):
-            return cls.__manager
+        # another thread may have ended the manager this one was attached to
+        attached = getattr(cls.__local, 'manager', None)
+        if attached is not None and attached is cls.__manager:
+            return attached
 
         with cls.__lock:
             if cls.__manager is None:
@@ -64,8 +66,8 @@ class VboxApi:
             elif threading.get_ident() != cls.__owner_thread:
                 cls.__manager.initPerThread()
 
-        cls.__local.attached = True
-        return cls.__manager
+            cls.__local.manager = cls.__manager
+            return cls.__manager
 
     @classmethod
     def __new_manager(cls) -> "VirtualBoxManager":
@@ -135,12 +137,9 @@ class VboxApi:
         """
         Release the API resources of the calling thread, keeping the manager for the other threads.
         """
-        if not getattr(cls.__local, 'attached', False):
-            return
-
-        cls.__local.attached = False
-        if cls.__manager is not None and threading.get_ident() != cls.__owner_thread:
-            cls.__manager.deinitPerThread()
+        attached, cls.__local.manager = getattr(cls.__local, 'manager', None), None
+        if attached is not None and attached is cls.__manager and threading.get_ident() != cls.__owner_thread:
+            attached.deinitPerThread()
 
     @classmethod
     @contextmanager
@@ -165,7 +164,7 @@ class VboxApi:
                 cls.__manager.deinit()
                 cls.__manager = None
                 cls.__owner_thread = None
-        cls.__local.attached = False
+        cls.__local.manager = None
 
     @classmethod
     @contextmanager

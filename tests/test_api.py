@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import ctypes
 import sys
 import time
 from types import SimpleNamespace
@@ -84,6 +85,35 @@ class TestWaitProgress:
         progress = MagicMock(completed=True, resultCode=0x10, errorInfo=None)
         with pytest.raises(VirtualMachinException, match='Unable to start: 0x10'):
             VboxApi.wait_progress(progress, 'Unable to start')
+
+    @pytest.mark.skipif(sys.platform != 'win32', reason='there is no COM')
+    def test_text_of_an_error_of_com(self, manager):
+        """The address of the object is taken from its printed form, which is up to pywin32."""
+        import pythoncom
+        alloc = ctypes.WinDLL('oleaut32').SysAllocString
+        alloc.restype, alloc.argtypes = ctypes.c_void_p, [ctypes.c_wchar_p]
+        out = ctypes.POINTER(ctypes.c_void_p)
+
+        def answer(value):
+            def function(_this, *arguments):
+                arguments[-1][0] = value() if value else _this
+                return 0
+            return function
+
+        query = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, out)(answer(None))
+        count = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(lambda _this: 1)
+        source = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, out)(answer(lambda: alloc('source')))
+        description = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, out)(answer(lambda: alloc('Нет сети')))
+        # IErrorInfo: QueryInterface, AddRef, Release, GetGUID, GetSource, GetDescription
+        functions = (query, count, count, source, source, description)
+        table = (ctypes.c_void_p * 6)(*[ctypes.cast(function, ctypes.c_void_p) for function in functions])
+        error = ctypes.c_void_p(ctypes.addressof(table))
+        info = SimpleNamespace(
+            _oleobj_=pythoncom.ObjectFromAddress(ctypes.addressof(error), pythoncom.IID_IDispatch)
+        )
+        manager.type = 'MSCOM'
+        assert VboxApi._progress_error(SimpleNamespace(resultCode=1, errorInfo=info)) == 'Нет сети'
+        del info  # it is released while its functions are still there
 
     def test_timeout(self, manager, no_sleep):
         progress = MagicMock(completed=False)

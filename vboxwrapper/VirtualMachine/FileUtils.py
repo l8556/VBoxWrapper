@@ -7,8 +7,8 @@ import shlex
 import time
 from collections import deque
 from contextlib import contextmanager, nullcontext, suppress
-from os import listdir, makedirs
-from os.path import abspath, basename, dirname, exists, isdir, isfile, islink, join, realpath
+from os import listdir, makedirs, truncate
+from os.path import abspath, basename, dirname, exists, getsize, isdir, isfile, islink, join, realpath
 from subprocess import CompletedProcess
 from typing import Callable
 from uuid import uuid4
@@ -55,12 +55,13 @@ class FileUtils:
     # the guest control alone does not apply the Linux user profile the way it does on Windows.
     _SHELLS = {
         'powershell': ('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', ['-Command']),
-        'cmd': ('C:\\Windows\\System32\\cmd.exe', ['/q', '/c']),
+        'cmd': ('C:\\Windows\\System32\\cmd.exe', ['/q', '/s', '/c']),
         'bash': ('/bin/bash', ['-l', '-c']),
     }
     # PowerShell joins everything after -Command into one script. Without this statement the output comes
     # in the OEM code page of the guest, where the letters the page does not have are lost.
     _POWERSHELL_UTF8 = '[Console]::OutputEncoding = [Text.Encoding]::UTF8;'
+    _POWERSHELL_UTF8_INPUT = '[Console]::InputEncoding = [Text.Encoding]::UTF8;'
     # Statements that have to stay the first ones of a script, after nothing but comments. An attribute,
     # e.g. [CmdletBinding()], stands in front of param() and unlike a type has parentheses.
     _POWERSHELL_HEADER = re.compile(
@@ -150,6 +151,8 @@ class FileUtils:
 
         This method starts the command with the shell of the guest operating system and waits
         until it has finished, collecting its output on the way.
+        The guest takes a command for finished only when nobody holds its output any more, so a process
+        left in the background needs an output of its own ('server > log 2>&1 &') or wait_stdout=False.
 
         :param wait_stdout: The command to wait for stdout
         :param stdout: If True, captures and optionally prints the standard output. Defaults to True.
@@ -164,7 +167,8 @@ class FileUtils:
         the value of the guest instead of extending it.
         :param stdin: Text fed to the standard input of the command, which is closed afterwards.
         Keeps secrets out of the command line of the guest, where any user could read them. The guest
-        takes about 64 KB, a longer text is an error and has to be copied as a file.
+        takes about 64 KB, a longer text is an error and has to be copied as a file. PowerShell reads other
+        letters than the English ones with Read-Host or [Console]::In, in $input they are damaged.
         :return: A `CompletedProcess` object containing the command, return code, stdout, and stderr.
         The output is read as UTF-8. PowerShell is switched to it, unless the command starts with param(), using
         or begin/process/end. Such a command and cmd write in the OEM code page and lose other letters than
@@ -189,7 +193,7 @@ class FileUtils:
                 result = operation(guest_session, error_message)
             return result or CompletedProcess(command, returncode=0, stdout='', stderr='')
         except (VboxException, OSError) as error:
-            return self._failed(command, str(error))
+            return self._failed(command, str(error).removeprefix('[red]'))  # the result is not a markup
 
     @contextmanager
     def _guest_session(self):
@@ -242,11 +246,16 @@ class FileUtils:
                 if 'not ready' in text or 'not_ready' in text:
                     if time.monotonic() >= ready_deadline:
                         raise
-                elif attempt >= max_attempts or not any(token in text for token in self._TRANSIENT_ERRORS):
+                elif attempt >= max_attempts or not self._is_transient(error):
                     raise
                 else:
                     attempt += 1
                 time.sleep(min(attempt * 0.5, 3.0))
+
+    @classmethod
+    def _is_transient(cls, error: VboxException) -> bool:
+        text = str(error).lower()
+        return any(token in text for token in cls._TRANSIENT_ERRORS)
 
     def _close_guest_session(self, guest_session) -> None:
         """
@@ -278,8 +287,6 @@ class FileUtils:
         parents = (*parents, realpath(source))
         for name in listdir(source):
             path, target = join(source, name), posixpath.join(remote_path, name)  # Windows guests take '/' too
-            if islink(path):
-                path = realpath(path)  # VirtualBox refuses to copy a link
             if isdir(path):
                 if realpath(path) not in parents:  # a link to a parent would be followed without an end
                     self._copy_dir_to(guest_session, path, target, error_message, parents)
@@ -310,11 +317,44 @@ class FileUtils:
         constants = self._api.constants()
         # without the flag VirtualBox refuses to write a file of the guest through a link
         flag = constants.FileCopyFlag_FollowLinks if follow_links else constants.FileCopyFlag_None
-        self._api.wait_progress(guest_session.fileCopyToGuest(source, remote_path, [flag]), error_message)
+        if islink(source):  # VirtualBox refuses to copy a link
+            if remote_path.endswith(('/', '\\')):  # the file is to get the name of the source
+                remote_path += basename(source)
+            source = realpath(source)
+        self._copy_file(lambda: guest_session.fileCopyToGuest(source, remote_path, [flag]), error_message)
 
     def _copy_file_from(self, guest_session, remote_path: str, destination: str, error_message: str) -> None:
-        progress = guest_session.fileCopyFromGuest(remote_path, destination, [self._api.constants().FileCopyFlag_None])
-        self._api.wait_progress(progress, error_message)
+        flags = [self._api.constants().FileCopyFlag_None]
+        old_size = getsize(destination) if isfile(destination) else 0
+        size = 0
+
+        def copy():
+            nonlocal size
+            if old_size:
+                # fileQuerySize() mixes up the arguments of its error text, which may crash the machine
+                size = guest_session.fsObjQueryInfo(remote_path, True).objectSize
+            return guest_session.fileCopyFromGuest(remote_path, destination, flags)
+
+        self._copy_file(copy, error_message)
+        if size < old_size == getsize(destination):  # VirtualBox leaves the end of a longer file in its place
+            truncate(destination, size)
+
+    def _copy_file(self, copy: Callable, error_message: str, max_attempts: int = 5) -> None:
+        """
+        Copy a file, repeating a failure that may pass. The session stays open: a new login would count
+        against the lockout policy of the guest account.
+        :param copy: Function that starts the copying and returns its IProgress.
+        :param error_message: Message of an error.
+        :param max_attempts: How many times the copying may fail.
+        """
+        for attempt in range(1, max_attempts + 1):
+            try:
+                with self._api.errors(error_message):
+                    return self._api.wait_progress(copy(), error_message)
+            except VboxException as error:
+                if attempt == max_attempts or not self._is_transient(error):
+                    raise
+                time.sleep(min(attempt, 3.0))
 
     def _list_guest_dir(self, guest_session, path: str) -> list[tuple]:
         """
@@ -396,6 +436,9 @@ class FileUtils:
         # Profile is honoured on Windows guests. Linux guests still get a minimal environment from
         # Guest Additions, so bash is started as a login shell (-l) and HOME/PATH are set explicitly.
         flags = [constants.ProcessCreateFlag_Profile]
+        if executable == self._SHELLS['cmd'][0]:
+            # The Guest Additions would put \" in place of every quote, which cmd does not understand.
+            flags.append(constants.ProcessCreateFlag_UnquotedArguments)
         if wait_stdout:
             flags += [constants.ProcessCreateFlag_WaitForStdOut, constants.ProcessCreateFlag_WaitForStdErr]
 
@@ -558,7 +601,8 @@ class FileUtils:
         :return: Data, empty when the stream has nothing to give.
         """
         try:
-            data = process.read(handle, self._READ_SIZE, self._READ_TIMEOUT)
+            # The guest answers at once even when it has nothing. What it sends after the timeout is lost.
+            data = process.read(handle, self._READ_SIZE, self._SESSION_TIMEOUT)
         except self._api.manager().oXcptClass:  # reading a closed stream raises
             return b''
         return bytes(data) if data else b''
@@ -575,7 +619,7 @@ class FileUtils:
         if self._is_windows_guest():
             return {}
 
-        home = f'/home/{self._username}'
+        home = '/root' if self._username == 'root' else f'/home/{self._username}'
         path = (
             '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:'
             f'{home}/.local/bin'
@@ -608,6 +652,10 @@ class FileUtils:
                         arguments = ['-InputFormat', 'none', *arguments]
                     if not self._POWERSHELL_HEADER.match(command):
                         arguments = [*arguments, self._POWERSHELL_UTF8]
+                        if has_input:
+                            arguments.append(self._POWERSHELL_UTF8_INPUT)
+                elif name == 'cmd':
+                    command = f'"{command}"'  # /s takes off these quotes and nothing else
                 return executable, [ntpath.basename(executable), *arguments, command]
 
         # An unknown shell is used as it is written, e.g. '/bin/sh -c'.

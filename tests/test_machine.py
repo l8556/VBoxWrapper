@@ -1,14 +1,16 @@
 # -*- coding: utf-8 -*-
 """What the classes of a machine ask VirtualBox for."""
 import os
+import sys
 import threading
 import time
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, PropertyMock
 
 import pytest
 from conftest import ApiError
 from vboxwrapper import Vbox, VboxApi, VboxException, VirtualMachine, VirtualMachinException
+from vboxwrapper.console import console
 
 
 @pytest.fixture
@@ -34,11 +36,16 @@ def finished() -> MagicMock:
 
 
 class TestPower:
-    @pytest.mark.parametrize('headless, frontend', [(True, 'headless'), (False, 'gui')])
-    def test_run(self, manager, machine, finished, headless, frontend):
+    @pytest.mark.parametrize('headless, frontend, platform, environment', [
+        (True, 'headless', 'win32', []), (False, 'gui', 'linux', ['DISPLAY=:1'])
+    ])
+    def test_run(self, manager, machine, finished, monkeypatch, headless, frontend, platform, environment):
         machine.launchVMProcess.return_value = finished
+        monkeypatch.setattr(sys, 'platform', platform)
+        monkeypatch.setenv('DISPLAY', ':1')
+        monkeypatch.delenv('XAUTHORITY', raising=False)
         VirtualMachine('vm').run(headless=headless)
-        machine.launchVMProcess.assert_called_once_with(manager.getSessionObject.return_value, frontend, [])
+        machine.launchVMProcess.assert_called_once_with(manager.getSessionObject.return_value, frontend, environment)
         manager.getSessionObject.return_value.unlockMachine.assert_called_once_with()
 
     def test_running_machine_is_not_started_again(self, machine):
@@ -103,6 +110,12 @@ class TestPower:
         VirtualMachine('vm').stop(wait_until_shutdown=False)
         assert sum(no_sleep) == seconds
         manager.openMachineSession.assert_not_called()
+
+    @pytest.mark.parametrize('state, warned', [('Locked', True), ('Unlocked', False)])
+    def test_stop_tells_when_the_machine_is_not_free(self, machine, no_sleep, capsys, state, warned):
+        machine.sessionState = f'SessionState_{state}'
+        VirtualMachine('vm').stop()
+        assert ('WARNING|vm|' in capsys.readouterr().out) is warned
 
     def test_stop_of_a_machine_that_is_off(self, manager, machine):
         VirtualMachine('vm').stop()
@@ -268,6 +281,16 @@ class TestSnapshots:
         locked.findSnapshot.assert_called_with('newer')
         locked.deleteSnapshot.assert_called_once_with(locked.findSnapshot.return_value.id)
 
+    @pytest.mark.parametrize('name', ['', None])
+    @pytest.mark.parametrize('change', [
+        lambda snapshot, name: snapshot.delete(name), lambda snapshot, name: snapshot.rename(name, 'new')
+    ])
+    def test_empty_name_is_not_the_first_snapshot(self, locked, name, change):
+        with pytest.raises(VirtualMachinException, match='name of the snapshot is empty'):
+            change(VirtualMachine('vm').snapshot, name)
+        locked.findSnapshot.assert_not_called()
+        locked.deleteSnapshot.assert_not_called()
+
     def test_failure_is_reported(self, locked):
         locked.takeSnapshot.return_value = MagicMock(
             completed=True, resultCode=1, errorInfo=SimpleNamespace(text='No space left')
@@ -313,6 +336,14 @@ class TestInfo:
         assert vm.get_parameters() == {'name': 'vm', 'OSTypeId': 'Ubuntu_64'}
         assert vm.get_parameter('ostypeid') == 'Ubuntu_64'
 
+    def test_parameters_of_xpcom(self, manager):
+        """What xpcom.client keeps on an object: (methods, getters, setters, constants) of every interface."""
+        getters = {'name': (3, [()]), 'OSTypeId': (4, [()]), 'teleporterPassword': (5, [()]), 'groups': (6, [(), ()])}
+        machine = SimpleNamespace(_interface_infos_={'a': ({'saveSettings': 7}, getters, {}, {}), 'b': None},
+                                  name='vm', OSTypeId='Ubuntu_64', teleporterPassword='secret', accessible=False)
+        manager.getVirtualBox().findMachine.return_value = machine
+        assert VirtualMachine('vm').get_parameters() == {'name': 'vm', 'OSTypeId': 'Ubuntu_64'}
+
     @pytest.mark.parametrize('groups, first, names', [
         (['/Tests', '/Other/Tests'], 'Tests', ['Tests', 'Tests']), (['/'], None, ['']), ([], None, [])
     ])
@@ -330,6 +361,10 @@ class TestInfo:
     def test_default_machine_folder(self, manager, machine):
         manager.getVirtualBox().systemProperties.defaultMachineFolder = 'D:/vms'
         assert VirtualMachine('vm').info.default_vm_dir == 'D:/vms'
+
+        type(manager.getVirtualBox()).systemProperties = PropertyMock(side_effect=ApiError('RPC server is unavailable'))
+        with pytest.raises(VboxException, match='RPC server is unavailable'):
+            VirtualMachine('vm').info.default_vm_dir
 
     def test_given_file_has_to_exist(self, machine):
         with pytest.raises(ValueError, match='not a file'):
@@ -368,6 +403,48 @@ def test_paths_do_not_depend_on_the_directory_of_virtualbox(manager, machine, lo
     vbox.openMachine.assert_called_once_with(os.path.abspath('vms/vm.vbox'), '')
 
 
+@pytest.mark.parametrize('name', ['vm [/tmp]', 'vm [old]', 'vm :x:', 'C:\\vms\\[new]', 'vms\\'])
+def test_names_are_not_markup(machine, locked, finished, no_sleep, capsys, name):
+    """rich raises for a closing tag it does not know and leaves out an opening one."""
+    locked.restoreSnapshot.return_value = finished
+    locked.findSnapshot.return_value.name = name
+    machine.getGuestPropertyValue.side_effect = ['', name] * 2
+    vm = VirtualMachine(name)
+    vm.set_cpus(1)
+    vm.snapshot.restore(name)
+    for status_bar in (True, False):
+        vm.wait_logged_user(status_bar=status_bar)
+    vm.snapshot.rename(name, 'new')
+    lines = capsys.readouterr().out.replace('\n', ' ')
+    assert f'|INFO|{name}| Restoring snapshot: {name}' in lines and f'Snapshot {name} has been renamed to new' in lines
+    assert console.render_str(f'[green]to {name}').plain == f'to {name}'  # as the last word too
+    assert '[/]' not in lines and '[cyan]' not in lines
+
+
+@pytest.mark.parametrize('outside', [False, True])
+def test_remaining_files_follow_the_machine(machine, locked, tmp_path, outside):
+    """The new directory may be inside of the old one, it must not be moved into itself."""
+    old = tmp_path / 'vm'
+    new = (tmp_path if outside else old) / 'group' / 'vm'
+    (old / 'logs').mkdir(parents=True)
+    for name in ('vm.vbox', 'notes.txt', 'logs/1.log'):
+        (old / name).touch()
+    machine.settingsFilePath = str(old / 'vm.vbox')
+
+    def move(_directory, _kind):
+        new.mkdir(parents=True)
+        machine.settingsFilePath = str((old / 'vm.vbox').rename(new / 'vm.vbox'))
+        return MagicMock(completed=True, resultCode=0)
+
+    locked.moveTo.side_effect = move
+    VirtualMachine('vm').move_to(str(new.parent), move_remaining_files=True, delete_old_directory=True)
+    assert sorted(path.relative_to(new).as_posix() for path in new.rglob('*')) == [
+        'logs', 'logs/1.log', 'notes.txt', 'vm.vbox'
+    ]
+    assert old.exists() is not outside
+    assert outside or os.listdir(old) == ['group']
+
+
 def test_running_machine_is_not_moved(manager, machine):
     machine.state = 5
     with pytest.raises(VirtualMachinException, match='must be powered off'):
@@ -375,17 +452,28 @@ def test_running_machine_is_not_moved(manager, machine):
     manager.openMachineSession.assert_not_called()
 
 
-def test_mounted_dvd_images_are_ejected(manager, locked, tmp_path):
+@pytest.mark.parametrize('inserted', [True, False])
+def test_dvd_images_are_ejected_and_forgotten(manager, machine, locked, tmp_path, inserted):
     path = tmp_path / 'vm.vbox'
     path.write_text('<VirtualBox xmlns="http://www.virtualbox.org/"><Machine><MediaRegistry><DVDImages>'
                     '<Image uuid="{33}" location="a.iso"/></DVDImages></MediaRegistry></Machine></VirtualBox>')
-    manager.getVirtualBox().findMachine.return_value.settingsFilePath = str(path)
-    manager.getVirtualBox().DVDImages = []
-    disk, empty, image = (MagicMock(controller='IDE', port=port, device=0) for port in range(3))
-    disk.medium.id, empty.medium, image.medium.id = '99', None, '33'
-    locked.mediumAttachments = [disk, empty, image]
+    machine.settingsFilePath = str(path)
+    # an image used by several machines is recorded in one of them, here in another one
+    own, shared = MagicMock(id='33', hostDrive=False), MagicMock(id='44', hostDrive=False)
+    manager.getVirtualBox().DVDImages = [own, shared]
+    media = [('HardDisk', MagicMock(hostDrive=False)), ('DVD', None), ('DVD', MagicMock(hostDrive=True))]
+    if inserted:
+        media += [('DVD', own), ('DVD', shared)]
+    machine.mediumAttachments = [
+        SimpleNamespace(type=f'DeviceType_{kind}', medium=medium, controller='IDE', port=port, device=0)
+        for port, (kind, medium) in enumerate(media)
+    ]
     VirtualMachine('vm').storage.remove_dvd_images()
-    locked.unmountMedium.assert_called_once_with('IDE', 2, 0, True)
+    ejected = [call.args for call in locked.unmountMedium.call_args_list]
+    assert ejected == ([('IDE', 3, 0, True), ('IDE', 4, 0, True)] if inserted else [])
+    assert manager.openMachineSession.called is inserted
+    own.close.assert_called_once_with()
+    shared.close.assert_not_called()
 
 
 class TestVbox:
@@ -448,6 +536,29 @@ class TestThreads:
             pass
         VboxApi.deinit_thread()
         assert manager.deinitPerThread.call_count == 1
+
+    @pytest.mark.filterwarnings('ignore::RuntimeWarning')
+    def test_worker_outlives_the_manager(self, manager):
+        """deinit() of one thread must not leave another one with no manager."""
+        def work():
+            VboxApi.manager()
+            self.run_in_thread(VboxApi.deinit)
+            managers.append(VboxApi.manager())
+
+        managers = []
+        VboxApi.manager()
+        self.run_in_thread(work)
+        assert managers == [manager]
+        VboxApi.deinit()
+        assert manager.deinit.call_count == 2  # the worker has made a new one
+
+        def end():
+            VboxApi.manager()
+            self.run_in_thread(VboxApi.deinit)
+            VboxApi.deinit_thread()
+
+        self.run_in_thread(end)
+        manager.deinitPerThread.assert_not_called()
 
     @pytest.mark.filterwarnings('ignore::RuntimeWarning')
     def test_manager_made_outside_the_main_thread_is_reported(self, manager, recwarn):

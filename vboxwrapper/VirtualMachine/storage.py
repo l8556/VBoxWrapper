@@ -32,7 +32,8 @@ class Storage(MachinePart):
 
     def remove_dvd_images(self, backup: bool = True) -> None:
         """
-        Eject the DVD images of the machine and forget them, the image files are kept.
+        Eject the DVD images from the drives of the machine and forget the ones recorded in it, the image
+        files are kept. An image used by several machines is recorded only in one of them.
         VirtualBox holds the settings of a registered machine in memory and writes them over the .vbox
         file, so the file is edited only while VirtualBox does not have the machine loaded from it.
         :param backup: Whether to create a backup of the edited .vbox file.
@@ -41,15 +42,19 @@ class Storage(MachinePart):
             return self.config_editor.remove_dvd_images(backup=backup)
 
         uuids = {image['uuid'] for image in self.get_dvd_images}
-        if not uuids:
-            return
+        with self._errors("read the DVD drives"):
+            dvd = self._api.constants().DeviceType_DVD
+            drives = [
+                (drive.controller, drive.port, drive.device)
+                for drive in self._api.array(self.machine, 'mediumAttachments')
+                if drive.type == dvd and drive.medium is not None and not drive.medium.hostDrive
+            ]
+        if drives:
+            with self._settings("eject the DVD images") as machine:
+                for drive in drives:
+                    machine.unmountMedium(*drive, True)
 
-        with self._settings("eject the DVD images") as machine:
-            for attachment in self._api.array(machine, 'mediumAttachments'):
-                if attachment.medium is not None and attachment.medium.id in uuids:
-                    machine.unmountMedium(attachment.controller, attachment.port, attachment.device, True)
-
-        for image in self._api.array(self._api.vbox(), 'DVDImages'):
+        for image in self._api.array(self._api.vbox(), 'DVDImages') if uuids else []:
             try:
                 with self._errors("remove a DVD image"):
                     if image.id in uuids:

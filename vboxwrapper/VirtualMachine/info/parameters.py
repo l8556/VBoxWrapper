@@ -151,7 +151,8 @@ def _read_system(machine) -> dict:
         'GuestMemoryBalloon': str(machine.memoryBalloonSize),
     }
     optional = {
-        'SessionName': machine.sessionName,
+        # a start that has failed leaves the name
+        'SessionName': machine.sessionName if machine.sessionState != constants.SessionState_Unlocked else '',
         'VMStateFile': machine.stateFilePath,
         'description': machine.description,
     }

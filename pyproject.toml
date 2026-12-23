@@ -29,7 +29,11 @@ dependencies = [
 api = ["vboxapi"]
 
 [dependency-groups]
-dev = ["pytest"]
+dev = [
+    "pytest",
+    # the text of an error is read by the address in the printed form of its objects, a test checks the form
+    "pywin32>=306; sys_platform == 'win32'",
+]
 
 [project.urls]
 Repository = "https://github.com/l8556/VBoxWrapper.git"

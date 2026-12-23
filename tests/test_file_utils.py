@@ -214,6 +214,61 @@ class TestCopy:
         assert result.returncode == 1 and 'Access denied' in result.stderr
         assert guest.session.fileCopyFromGuest.call_count == 1
 
+    @pytest.mark.parametrize('trailing, target', [('new', '/tmp/new'), ('', '/tmp/link')])
+    def test_host_file_that_is_a_link(self, guest, files, tmp_path, trailing, target):
+        (tmp_path / 'real.txt').touch()
+        link(tmp_path / 'link', tmp_path / 'real.txt')
+        assert files.copy_to(str(tmp_path / 'link'), f'/tmp/{trailing}').returncode == 0
+        assert guest.session.fileCopyToGuest.call_args.args[:2] == (os.path.realpath(tmp_path / 'real.txt'), target)
+
+    @pytest.mark.parametrize('directory', [False, True])
+    @pytest.mark.parametrize('size, copied, result', [
+        (3, b'new', b'new'), (0, b'', b''), (3, b'new, longer than old', b'new, longer than old'),
+        (3, b'new+', b'new'),  # a log that has grown after its size was read
+    ])
+    def test_longer_file_of_the_host_leaves_no_tail(
+            self, guest, files, tmp_path, no_sleep, directory, size, copied, result
+    ):
+        """VirtualBox writes over the old file without cutting it."""
+        (tmp_path / 'log').write_bytes(b'old content')
+
+        def copy(_source, destination, _flags):
+            with open(destination, 'r+b') as file:
+                file.write(copied)
+            return MagicMock(completed=True, resultCode=0)
+
+        guest.session.directoryExists.return_value = directory
+        guest.session.directoryOpen.return_value = guest_directory(('log', 'File'))
+        # a failure that passes, then the size
+        guest.session.fsObjQueryInfo.side_effect = [ApiError('VERR_TIMEOUT'), SimpleNamespace(objectSize=size)]
+        guest.session.fileCopyFromGuest.side_effect = copy
+        assert files.copy_from('/x', str(tmp_path if directory else tmp_path / 'log')).returncode == 0
+        assert (tmp_path / 'log').read_bytes() == result
+
+    def test_file_of_the_host_outlives_a_failure(self, guest, files, tmp_path):
+        (tmp_path / 'log').write_bytes(b'old content')
+        guest.session.directoryExists.return_value = False
+        guest.session.fsObjQueryInfo.side_effect = ApiError('No such file')
+        result = files.copy_from('/x', str(tmp_path / 'log'))
+        assert result.returncode == 1 and 'No such file' in result.stderr
+        assert (tmp_path / 'log').read_bytes() == b'old content'
+
+    @pytest.mark.parametrize('failures, code', [(4, 0), (5, 1)])
+    @pytest.mark.parametrize('operation, method', [
+        (lambda files, path: files.copy_to(__file__, '/x'), 'fileCopyToGuest'),
+        (lambda files, path: files.copy_from('/x', str(path / 'x')), 'fileCopyFromGuest'),
+    ])
+    def test_failure_that_may_pass_needs_no_new_login(
+            self, guest, files, tmp_path, no_sleep, operation, method, failures, code
+    ):
+        guest.session.directoryExists.return_value = False
+        failed = MagicMock(completed=True, resultCode=1, errorInfo=SimpleNamespace(text='VERR_TIMEOUT'))
+        copy = getattr(guest.session, method)
+        copy.side_effect = [ApiError('VERR_TIMEOUT'), *[failed] * (failures - 1), copy.return_value]
+        assert operation(files, tmp_path).returncode == code
+        assert (copy.call_count, guest.createSession.call_count) == (5, 1)
+        assert no_sleep[:4] == [1, 2, 3, 3]
+
     @pytest.mark.parametrize('kind', ['File', 'Directory'])
     @pytest.mark.parametrize('name', [f'..{os.sep}evil', pytest.param(
         'C:evil', marks=pytest.mark.skipif(os.name != 'nt', reason='it is a usual name there')
@@ -270,6 +325,30 @@ class TestRunCmd:
         assert (executable, arguments) == ('/bin/bash', ['bash', '-l', '-c', 'ls'])
         assert {'A=1', 'HOME=/home/user'} <= set(environment)
 
+    def test_home_of_root(self, guest):
+        guest.session.processCreate.return_value = process()
+        FileUtils('vm', 'root', 'secret', 'linux').run_cmd('ls')
+        assert 'HOME=/root' in guest.session.processCreate.call_args.args[3]
+
+    def test_late_answer_is_not_lost(self, guest, files):
+        """The guest has already taken the data out of the pipe, nobody gets it again."""
+        busy, chunks = process(), [b'', b'late']
+
+        def read(handle, _size, timeout):
+            if handle == 1 and chunks and chunks.pop() and timeout < 5000:
+                raise ApiError('VERR_TIMEOUT')
+            return b'late' if handle == 1 and len(chunks) == 1 else b''
+
+        busy.read = read
+        guest.session.processCreate.return_value = busy
+        assert files.run_cmd('ls').stdout == 'late'
+
+    def test_error_is_not_a_markup(self, manager, files, capsys):
+        manager.getVirtualBox().findMachine.side_effect = ApiError('no [old] server')
+        result = files.run_cmd('ls').stderr
+        assert result.startswith('|ERROR| Unable to look for') and 'no [old] server' in result
+        assert result in capsys.readouterr().out.replace('\n', ' ')
+
     @pytest.mark.parametrize('status_bar', [True, False])
     def test_output_the_console_cannot_show(self, guest, files, monkeypatch, status_bar):
         monkeypatch.setattr(sys, 'stdout', io.TextIOWrapper(io.BytesIO(), encoding='cp1251'))
@@ -293,7 +372,7 @@ class TestRunCmd:
             'powershell.exe', '-InputFormat', 'none', '-Command',
             '[Console]::OutputEncoding = [Text.Encoding]::UTF8;', 'x'
         ]),
-        ('cmd.exe', 'C:\\Windows\\System32\\cmd.exe', ['cmd.exe', '/q', '/c', 'x']),
+        ('cmd.exe', 'C:\\Windows\\System32\\cmd.exe', ['cmd.exe', '/q', '/s', '/c', '"x"']),
         ('/bin/sh -c', '/bin/sh', ['sh', '-c', 'x']),
     ])
     def test_shells(self, guest, files, shell, executable, arguments):
@@ -304,7 +383,17 @@ class TestRunCmd:
         files.os_type = 'Windows 10'
         guest.session.processCreate.return_value = process()
         files.run_cmd('$input', stdin='text')
-        assert '-InputFormat' not in guest.session.processCreate.call_args.args[1]
+        arguments = guest.session.processCreate.call_args.args[1]
+        assert '-InputFormat' not in arguments
+        assert arguments[-2:] == ['[Console]::InputEncoding = [Text.Encoding]::UTF8;', '$input']
+
+    @pytest.mark.parametrize('shell, unquoted', [('cmd', True), ('powershell', False), ('/bin/sh -c', False)])
+    def test_quotes_reach_only_cmd_as_they_are(self, guest, files, shell, unquoted):
+        files.os_type = 'Windows 10'
+        guest.session.processCreate.return_value = process()
+        files.run_cmd('"C:\\Program Files\\a.exe" "b c"', shell=shell)
+        flags = guest.session.processCreate.call_args.args[4]
+        assert ('ProcessCreateFlag_UnquotedArguments' in flags) is unquoted
 
     @pytest.mark.parametrize('command, first', [
         ('param([switch]$Apply) 1', True), ('# help\n<# more #>\n[CmdletBinding()]\nparam($a)', True),
@@ -369,11 +458,12 @@ class TestRunCmd:
         updates = shown.return_value.status.return_value.__enter__.return_value.update.call_args_list
         assert [str(update.args[0]) for update in updates] == ['3\n4', '3\n45']
 
-    def test_password_goes_through_the_standard_input(self, guest, capsys):
+    @pytest.mark.parametrize('username, text', [('user', b'old\nnew\nnew\n'), ('root', b'new\nnew\n')])
+    def test_password_goes_through_the_standard_input(self, guest, capsys, username, text):
         guest.session.processCreate.return_value = passwd = process()
-        VirtualMachine('vm').change_guest_password('new', username='user', password='old')
-        assert guest.session.processCreate.call_args.args[1][-1] == 'passwd user'
-        assert passwd.write.call_args.args[:3] == (0, 'ProcessInputFlag_EndOfFile', b'old\nnew\nnew\n')
+        VirtualMachine('vm').change_guest_password('new', username=username, password='old')
+        assert guest.session.processCreate.call_args.args[1][-1] == 'passwd'
+        assert passwd.write.call_args.args[:3] == (0, 'ProcessInputFlag_EndOfFile', text)
         assert 'is changed' in capsys.readouterr().out
 
         guest.session.processCreate.return_value = process(exit_code=10)

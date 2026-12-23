@@ -67,6 +67,13 @@ def test_system(machine):
     assert not {'SecureBoot', 'NvramFile', 'description', 'VMStateFile', 'SessionName', 'CurrentSnapshotName'} & {*settings}
 
 
+@pytest.mark.parametrize('state, name', [('Locked', 'headless'), ('Unlocked', None)])
+def test_session_name(machine, state, name):
+    """A start that has failed leaves the name on the machine."""
+    machine.sessionName, machine.sessionState = 'headless', f'SessionState_{state}'
+    assert read(machine).get('SessionName') == name
+
+
 def test_parameter(machine):
     """IMachine has groups as well, but as a list."""
     names = ('groups', 'ostype', 'cfgfile', 'vmstate', 'audio', 'pae', 'platformArchitecture', 'STATE')

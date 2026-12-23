@@ -17,8 +17,8 @@ snapshot management, and network configuration through an intuitive Python API.
 
 ## Installation
 
-VBoxWrapper requires Python 3.12 or higher and VirtualBox to be installed
-on your system.
+VBoxWrapper requires Python 3.12 or higher and VirtualBox 7.2 or newer to be
+installed on your system.
 
 The library works only through the Python API that comes with VirtualBox, it
 never runs `VBoxManage`, so the `vboxapi` bindings have to be available to
@@ -169,7 +169,8 @@ def run_tests(vm_name: str) -> None:
 
 
 with ThreadPoolExecutor(max_workers=3) as pool:
-    pool.map(run_tests, ['Ubuntu22', 'Debian11', 'Fedora39'])
+    # reading the results raises the errors of the workers
+    list(pool.map(run_tests, ['Ubuntu22', 'Debian11', 'Fedora39']))
 ```
 
 ## Documentation
@@ -207,7 +208,7 @@ to control it:
 - `set_memory(num: int)`: Set the amount of memory.
 - `get_logged_user()`: Get the logged-in user.
 - `change_guest_password(new_password, username, password)`: Change the
-  password of a guest user.
+  password of a user of a Linux guest.
 - `power_status()`: Check the power status of the virtual machine.
 - `get_os_type()`: Retrieve the operating system type of the virtual machine.
 - `get_info(machine_readable=False)`: Get the guest properties as text, or the
@@ -226,6 +227,9 @@ to control it:
 - `snapshot.rename(old_name: str, new_name: str)`: Rename a snapshot.
 - `snapshot.get_current_snapshot_info()`, `snapshot.get_snapshots_info()`: Get
   the UUID, the name, the time and the description.
+
+Every method takes the UUID of a snapshot as well as its name. Of the snapshots
+with the same name VirtualBox takes the first in the list, usually the oldest.
 
 #### Network Configuration
 

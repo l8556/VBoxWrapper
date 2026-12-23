@@ -207,7 +207,8 @@ class Info:
     def get_parameters(self) -> dict:
         """
         Get all machine parameters, generated from the properties the API exposes on IMachine.
-        Values are converted to strings, the password of the teleporter is left out.
+        Values are converted to strings, the password of the teleporter is left out, on Linux and macOS
+        the lists as well.
         :return: Dictionary with parameter names and their values, empty if the machine is not registered.
         """
         machine = self.machine
@@ -296,7 +297,8 @@ class Info:
         This is the folder where new VMs are created by default.
         :return: Path to the default machine folder or None if not found.
         """
-        return cls._api.vbox().systemProperties.defaultMachineFolder or None
+        with cls._api.errors("[red]|ERROR| Unable to read the default machine folder"):
+            return cls._api.vbox().systemProperties.defaultMachineFolder or None
 
     def _errors(self, action: str):
         """
@@ -343,9 +345,15 @@ class Info:
         :param obj: API object to inspect.
         :return: Sorted property names.
         """
-        # MSCOM keeps the property map on the generated wrapper, XPCOM exposes the members directly.
-        properties = getattr(obj, '_prop_map_get_', None)
-        names = properties.keys() if properties is not None else dir(obj)
+        # MSCOM keeps the property map on the generated wrapper.
+        names = getattr(obj, '_prop_map_get_', None)
+        if names is None:
+            # XPCOM keeps (methods, getters, setters, constants) of every interface, None for an unknown one.
+            # A getter is its index and its parameters: only the result, unless it returns a list.
+            names = [
+                name for interface in obj._interface_infos_.values() if interface
+                for name, (_, parameters) in interface[1].items() if len(parameters) == 1
+            ]
         return sorted(name for name in names if not name.startswith('_') and 'InternalAndReserved' not in name)
 
     @classmethod

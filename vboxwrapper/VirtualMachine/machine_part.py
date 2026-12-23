@@ -111,10 +111,10 @@ class MachinePart:
             console.print(message)
 
         start_time = time.monotonic()
-        with console.status(message) if status_bar else nullcontext() as status:
+        with console.status('') if status_bar else nullcontext() as status:
             while (elapsed := time.monotonic() - start_time) < timeout:
                 if status:
-                    status.update(f"{message}: {elapsed:.0f}/{timeout}")
+                    status.update(console.render_str(f"{message}: {elapsed:.0f}/{timeout}", highlight=False))
                 if value := getter():
                     return value
                 time.sleep(interval)

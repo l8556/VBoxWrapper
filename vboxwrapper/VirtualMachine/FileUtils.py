@@ -169,6 +169,7 @@ class FileUtils:
         Keeps secrets out of the command line of the guest, where any user could read them. The guest
         takes about 64 KB, a longer text is an error and has to be copied as a file. PowerShell reads other
         letters than the English ones with Read-Host or [Console]::In, in $input they are damaged.
+        PowerShell 2.0 gives the text only in $input: [Console]::In is empty there and Read-Host never ends.
         :return: A `CompletedProcess` object containing the command, return code, stdout, and stderr.
         The output is read as UTF-8. PowerShell is switched to it, unless the command starts with param(), using
         or begin/process/end. Such a command and cmd write in the OEM code page and lose other letters than

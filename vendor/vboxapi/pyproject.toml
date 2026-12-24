@@ -19,11 +19,21 @@ package-dir = { "" = "src" }
 [tool.setuptools.packages.find]
 where = ["src"]
 
-# Rebuild when the backend or the VirtualBox location changes; after a VirtualBox upgrade
-# run `uv sync --reinstall-package vboxapi` to pick up the new bindings.
+# Rebuild when the backend, the VirtualBox location or the SDK changes. The SDK is watched in the
+# default installation directories only: after upgrading a VirtualBox installed elsewhere run
+# `uv sync --extra api --reinstall-package vboxapi`. On Windows the file keeps the date Oracle built it,
+# which may be older than this checkout, so the directory, created by the installer, is watched too.
 [tool.uv]
 cache-keys = [
     { file = "pyproject.toml" },
     { file = "vboxapi_backend.py" },
     { env = "VBOX_MSI_INSTALL_PATH" },
+    { env = "VBOX_INSTALL_PATH" },
+    { env = "VBOX_PROGRAM_PATH" },
+    { file = "C:/Program Files/Oracle/VirtualBox/sdk/installer/python/vboxapi/src/vboxapi/VirtualBox_constants.py" },
+    { dir = "C:/Program Files/Oracle/VirtualBox/sdk/installer/python/vboxapi/src/vboxapi" },
+    { file = "/Applications/VirtualBox.app/Contents/MacOS/sdk/installer/python/vboxapi/src/vboxapi/VirtualBox_constants.py" },
+    { file = "/usr/lib/virtualbox/sdk/installer/python/vboxapi/src/vboxapi/VirtualBox_constants.py" },
+    { file = "/usr/local/lib/virtualbox/sdk/installer/python/vboxapi/src/vboxapi/VirtualBox_constants.py" },
+    { file = "/opt/VirtualBox/sdk/installer/python/vboxapi/src/vboxapi/VirtualBox_constants.py" },
 ]

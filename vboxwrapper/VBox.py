@@ -1,18 +1,19 @@
 # -*- coding: utf-8 -*-
-import re
 from os.path import basename
 
-from . import VirtualMachine
+from .VirtualMachine import VirtualMachine
 from .VMExceptions import VboxException
-from .commands import Commands as cmd
+from .api import VboxApi
 
 
 class Vbox:
     """
     Class for interacting with VirtualBox and managing virtual machines.
     """
-    # A line of `vboxmanage list vms`: "<name>" {<uuid>}. The name may contain spaces.
-    _vm_line = re.compile(r'"(?P<name>.*)" \{(?P<uuid>[0-9a-fA-F-]+)\}')
+
+    _api = VboxApi
+    # VirtualBox cannot read the name of a machine whose .vbox file is missing or broken.
+    _INACCESSIBLE_NAME = '<inaccessible>'
 
     def vm_list(self, group_name: str = None) -> list[list[str]]:
         """
@@ -20,11 +21,11 @@ class Vbox:
         :param group_name: Filter virtual machines by group name.
         :return: List of virtual machine names and UUIDs. [[name, uuid]]
         """
-        vm_list = [
-            [match['name'], match['uuid']]
-            for match in map(self._vm_line.fullmatch, self._vboxmanage_lines(cmd.list))
-            if match
-        ]
+        with self._api.errors("[red]|ERROR| Unable to list the virtual machines"):
+            vm_list = [
+                [machine.name if machine.accessible else self._INACCESSIBLE_NAME, str(machine.id).strip('{}')]
+                for machine in self._api.array(self._api.vbox(), 'machines')
+            ]
         if isinstance(group_name, str):
             group_name = self.check_group_name(group_name)
             return [vm for vm in vm_list if group_name in VirtualMachine(vm[1]).get_group_names()]
@@ -58,13 +59,14 @@ class Vbox:
         """
         return [vm[1] for vm in self.vm_list(group_name)]
 
-    @staticmethod
-    def get_group_list() -> list:
+    @classmethod
+    def get_group_list(cls) -> list:
         """
         Get a list of available groups.
         :return: List of group names.
         """
-        return [basename(group.replace('"', '')) for group in Vbox._vboxmanage_lines(cmd.group_list)]
+        with cls._api.errors("[red]|ERROR| Unable to list the groups"):
+            return [basename(group) for group in cls._api.array(cls._api.vbox(), 'machineGroups')]
 
     def check_group_name(self, group_name: str) -> str:
         """
@@ -85,22 +87,4 @@ class Vbox:
         :param vm_name_or_uuid: Virtual machine name or UUID.
         :return: True if the virtual machine is registered, False otherwise.
         """
-        vm_list = self.vm_list()
-        for vm_name, vm_uuid in vm_list:
-            if vm_name_or_uuid in (vm_name, vm_uuid):
-                return True
-        return False
-
-    @staticmethod
-    def _vboxmanage_lines(command: str) -> list[str]:
-        """
-        Run a vboxmanage command and get the lines of its output.
-        vboxmanage writes UTF-8, so the output is read as UTF-8 and not in the locale encoding
-        (cp1251 and the like on Windows), which garbles non-ASCII names.
-        :param command: Command to run.
-        :return: Lines of the standard output.
-        """
-        result = cmd.run(command, stdout=False, stderr=False)
-        if result.returncode != 0:
-            raise VboxException(f"[red]|ERROR| {command} failed with exit code {result.returncode}: {result.stderr}")
-        return result.stdout.splitlines()
+        return self._api.get_machine(vm_name_or_uuid) is not None

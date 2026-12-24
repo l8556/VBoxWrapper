@@ -77,6 +77,8 @@ def _prepare_sources() -> None:
     """Copy the SDK sources into this package and resolve the installer placeholders."""
     install_dir = _find_install_dir()
     shutil.rmtree(_TARGET_DIR, ignore_errors=True)
+    # setuptools keeps the newer files of an earlier build, which may come from another VirtualBox
+    shutil.rmtree(_HERE / "build", ignore_errors=True)
     shutil.copytree(_find_sdk_sources(install_dir), _TARGET_DIR)
 
     init_file = _TARGET_DIR / "__init__.py"

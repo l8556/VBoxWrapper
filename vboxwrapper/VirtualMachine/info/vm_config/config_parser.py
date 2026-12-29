@@ -108,5 +108,5 @@ class ConfigParser:
             'uuid': snapshot.get('uuid', '').strip('{}'),
             'name': snapshot.get('name', ''),
             'created': snapshot.get('timeStamp', None),
-            'description': snapshot.get('description', '')
+            'description': snapshot.findtext(self.get_tag('Description'), '')
         }

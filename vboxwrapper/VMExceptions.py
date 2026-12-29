@@ -1,5 +1,8 @@
 # -*- coding: utf-8 -*-
 
-class VirtualMachinException(Exception): ...
+class VboxException(Exception):
+    """VirtualBox or its API has refused an operation."""
 
-class VboxException(Exception): ...
+
+class VirtualMachinException(VboxException):
+    """An operation on a virtual machine has failed."""

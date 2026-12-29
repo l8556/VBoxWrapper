@@ -1,3 +1,7 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "vboxwrapper"
 version = "0.1.0"
@@ -8,11 +12,9 @@ requires-python = ">=3.12"
 classifiers=[
     'Operating System :: OS Independent',
     "Programming Language :: Python :: 3 :: Only",
-    'Programming Language :: Python :: 3.7',
-    'Programming Language :: Python :: 3.8',
-    'Programming Language :: Python :: 3.9',
-    'Programming Language :: Python :: 3.10',
-    'Programming Language :: Python :: 3.11',
+    'Programming Language :: Python :: 3.12',
+    'Programming Language :: Python :: 3.13',
+    'Programming Language :: Python :: 3.14',
     'Programming Language :: Python :: Implementation :: PyPy',
     'Programming Language :: Python :: Implementation :: CPython',
 ]
@@ -21,5 +23,26 @@ dependencies = [
     "rich>=15.0.0",
 ]
 
+# The bindings are built from the SDK of a locally installed VirtualBox, which is missing on hosts
+# that only import the package (CI, linters), so they are requested explicitly: vboxwrapper[api].
+[project.optional-dependencies]
+api = ["vboxapi"]
+
+[dependency-groups]
+dev = [
+    "pytest",
+    # the text of an error is read by the address in the printed form of its objects, a test checks the form
+    "pywin32>=306; sys_platform == 'win32'",
+]
+
 [project.urls]
 Repository = "https://github.com/l8556/VBoxWrapper.git"
+
+# Exclude vendor/ from the wheel; it is only a path source for the vboxapi dependency.
+[tool.setuptools.packages.find]
+include = ["vboxwrapper*"]
+
+# The VirtualBox API bindings are not published on PyPI, `vendor/vboxapi` builds them from the
+# SDK of the locally installed VirtualBox.
+[tool.uv.sources]
+vboxapi = { path = "vendor/vboxapi" }
